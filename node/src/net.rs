@@ -52,6 +52,11 @@ pub const MAX_BOOK: usize = 512;
 /// branches). Bounds memory and per-message CPU under a flood of valid-PoW
 /// forks; no hash index yet, so the linear sibling/ancestor scan is capped too.
 pub const MAX_FORK_BLOCKS: usize = 512;
+/// Max blocks in one MSG_BLOCKS batch (bounds per-message CPU).
+pub const MAX_BLOCKS_PER_MSG: usize = 256;
+/// Encoded byte budget for one MSG_BLOCKS payload, leaving room for the
+/// message-type byte and 4-byte frame length under MAX_MSG.
+const MAX_BLOCKS_BATCH_BYTES: usize = MAX_MSG - 64;
 /// Max addrs accepted in one ADDR message.
 pub const MAX_ADDR_MSG: usize = 1024;
 
@@ -311,6 +316,26 @@ fn read_block(r: &mut Reader<'_>) -> Result<Block, NetError> {
         transactions,
         nonce,
     })
+}
+
+/// Select a bounded batch of blocks above `from_height` whose encoded
+/// MSG_BLOCKS payload fits in one frame. A single ML-DSA block is kilobytes,
+/// so an unbounded reply eventually exceeds MAX_MSG and breaks chain sync.
+fn block_batch(blocks: &[Block], from_height: u64) -> Vec<Block> {
+    let mut batch = Vec::new();
+    let mut bytes = 4usize; // u32 block count
+    for b in blocks {
+        if b.height <= from_height || batch.len() >= MAX_BLOCKS_PER_MSG {
+            continue;
+        }
+        let size = encode_block(b).len();
+        if bytes + size > MAX_BLOCKS_BATCH_BYTES {
+            break;
+        }
+        bytes += size;
+        batch.push(b.clone());
+    }
+    batch
 }
 
 pub fn encode_blocks(blocks: &[Block]) -> Vec<u8> {
@@ -783,9 +808,10 @@ pub fn handle_conn(mut stream: TcpStream, state: &NodeState) -> Result<(), NetEr
             }
             MSG_GETBLOCKS => {
                 let from = decode_u64(&m.payload)?;
-                let store = state.blocks.lock().expect("store poisoned");
-                let reply: Vec<Block> = store.iter().filter(|b| b.height > from).cloned().collect();
-                drop(store);
+                let reply = {
+                    let store = state.blocks.lock().expect("store poisoned");
+                    block_batch(&store, from)
+                };
                 write_message(&mut stream, MSG_BLOCKS, &encode_blocks(&reply))?;
             }
             MSG_GETADDR => {
@@ -808,6 +834,9 @@ pub fn handle_conn(mut stream: TcpStream, state: &NodeState) -> Result<(), NetEr
                 // Unsolicited push from a taller peer. Validate every block;
                 // one bad block and we drop the connection (misbehaving peer).
                 let blocks = decode_blocks(&m.payload)?;
+                if blocks.len() > MAX_BLOCKS_PER_MSG {
+                    return Err(NetError::TooLarge);
+                }
                 for b in &blocks {
                     state.apply_incoming(b)?;
                 }
@@ -1087,24 +1116,39 @@ pub fn gossip_round(peer: &str, state: &NodeState) -> Result<GossipRound, NetErr
     // 3. sync blocks FIRST: a tx can only validate against a UTXO set that
     // already contains its prevout, so chain sync precedes mempool relay.
     if their_height > our_height {
-        write_message(&mut s, MSG_GETBLOCKS, &encode_u64(our_height))?;
-        let m = read_message(&mut s)?;
-        if m.kind != MSG_BLOCKS {
-            return Err(NetError::UnknownMsg(m.kind));
-        }
-        let blocks = decode_blocks(&m.payload)?;
-        for b in &blocks {
-            state.apply_incoming(b)?;
-            round.pulled += 1;
+        // Pull in bounded batches: a PQ chain outgrows a single 4 MiB frame
+        // quickly (~1.5k ML-DSA blocks), so one GETBLOCKS is not enough.
+        let mut cursor = our_height;
+        while cursor < their_height {
+            write_message(&mut s, MSG_GETBLOCKS, &encode_u64(cursor))?;
+            let m = read_message(&mut s)?;
+            if m.kind != MSG_BLOCKS {
+                return Err(NetError::UnknownMsg(m.kind));
+            }
+            let blocks = decode_blocks(&m.payload)?;
+            if blocks.len() > MAX_BLOCKS_PER_MSG {
+                return Err(NetError::TooLarge);
+            }
+            if blocks.is_empty() {
+                break; // peer has nothing above cursor
+            }
+            let mut advanced = false;
+            for b in &blocks {
+                if b.height > cursor {
+                    cursor = b.height;
+                    advanced = true;
+                }
+                state.apply_incoming(b)?;
+                round.pulled += 1;
+            }
+            if !advanced {
+                break;
+            }
         }
     } else if our_height > their_height {
-        let blocks: Vec<Block> = {
+        let blocks = {
             let store = state.blocks.lock().expect("store poisoned");
-            store
-                .iter()
-                .filter(|b| b.height > their_height)
-                .cloned()
-                .collect()
+            block_batch(&store, their_height)
         };
         if !blocks.is_empty() {
             write_message(&mut s, MSG_BLOCKS, &encode_blocks(&blocks))?;
@@ -1396,6 +1440,49 @@ mod tests {
         let dec = decode_blocks(&encode_blocks(&blocks)).expect("decode many");
         assert_eq!(dec.len(), 5);
         assert_eq!(dec[3].nonce, 21);
+    }
+
+    #[test]
+    fn block_batch_respects_count_and_byte_budget() {
+        // Count cap: small blocks must stop at MAX_BLOCKS_PER_MSG.
+        let small: Vec<Block> = (1..=(MAX_BLOCKS_PER_MSG + 5) as u64)
+            .map(|h| fake_block(h, "aa"))
+            .collect();
+        let b = block_batch(&small, 0);
+        assert_eq!(b.len(), MAX_BLOCKS_PER_MSG);
+        assert!(encode_blocks(&b).len() <= MAX_MSG);
+
+        // Byte cap: fat PQ blocks must stop before the 4 MiB frame limit,
+        // even though the count cap has not been reached.
+        let fat: Vec<Block> = (1..=40u64)
+            .map(|h| {
+                let mut blk = fake_block(h, "bb");
+                blk.transactions[0].outputs[0].pubkey = vec![0xAB; 160 * 1024];
+                blk
+            })
+            .collect();
+        let b = block_batch(&fat, 0);
+        assert!(b.len() < MAX_BLOCKS_PER_MSG);
+        assert!(b.len() > 1);
+        assert!(encode_blocks(&b).len() <= MAX_BLOCKS_BATCH_BYTES);
+        assert!(encode_blocks(&b).len() + encode_block(&fat[b.len()]).len() > MAX_BLOCKS_BATCH_BYTES);
+    }
+
+    #[test]
+    fn gossip_pull_more_than_one_batch() {
+        // A PQ chain of 260 blocks exceeds MAX_BLOCKS_PER_MSG in one reply;
+        // gossip_round must pull it in multiple GETBLOCKS batches.
+        let n = MAX_BLOCKS_PER_MSG as u64 + 4;
+        let (st_b, blocks_b) = mined_chain(n);
+        let tip_b = st_b.tip_hash.clone();
+        let b = node_with(st_b, blocks_b, "10.0.0.17:18444");
+        let addr_b = spawn_server(b.clone());
+
+        let c = node_with(ChainState::new(D), Vec::new(), "10.0.0.18:18444");
+        let r = gossip_round(&addr_b, &c).expect("multi-batch pull");
+        assert_eq!(r.pulled, n as usize);
+        assert_eq!(c.best_height(), n);
+        assert_eq!(c.chain.lock().unwrap().tip_hash, tip_b);
     }
 
     #[test]
