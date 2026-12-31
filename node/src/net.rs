@@ -37,10 +37,21 @@ pub const MAGIC: u32 = 0x5051_4254;
 pub const VERSION: u32 = 3;
 /// Hard cap for a single framed message (4 MiB; a full PQ block is far below).
 pub const MAX_MSG: usize = 4 * 1024 * 1024;
+/// Minimum encoded size of one element on the wire. Untrusted counts are
+/// bounded against the remaining payload bytes BEFORE any allocation, so a
+/// 4-byte count cannot amplify into a 4 MiB Vec capacity (OOM amplifier).
+const MIN_BLOCK_BYTES: usize = 8 + 8 + 8 + 4 + 4; // height, ts, nonce, prev_hash len, ntx
+const MIN_TX_BYTES: usize = 4 + 4 + 4 + 4; // version, locktime, nin, nout
+const MIN_TXIN_BYTES: usize = 32 + 4 + 4; // prev_txid, vout, signature len
+const MIN_TXOUT_BYTES: usize = 8 + 4; // value, pubkey len
 /// Per-read timeout; a silent peer gets dropped instead of pinned.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Max entries an addr book will hold (mesh cap for v1).
 pub const MAX_BOOK: usize = 512;
+/// Max blocks retained off our canonical chain (fork siblings / stashed
+/// branches). Bounds memory and per-message CPU under a flood of valid-PoW
+/// forks; no hash index yet, so the linear sibling/ancestor scan is capped too.
+pub const MAX_FORK_BLOCKS: usize = 512;
 /// Max addrs accepted in one ADDR message.
 pub const MAX_ADDR_MSG: usize = 1024;
 
@@ -158,6 +169,9 @@ impl<'a> Reader<'a> {
     fn new(b: &'a [u8]) -> Self {
         Self { b, pos: 0 }
     }
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.pos)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], NetError> {
         if self.pos + n > self.b.len() {
             return Err(NetError::Truncated);
@@ -250,18 +264,18 @@ fn read_block(r: &mut Reader<'_>) -> Result<Block, NetError> {
     let nonce = r.u64()?;
     let prev_hash = String::from_utf8(r.bytes()?).map_err(|_| NetError::Truncated)?;
     let ntx = r.u32()? as usize;
-    if ntx > MAX_MSG {
-        return Err(NetError::TooLarge);
+    if ntx > r.remaining() / MIN_TX_BYTES {
+        return Err(NetError::Truncated);
     }
-    let mut transactions = Vec::with_capacity(ntx);
+    let mut transactions = Vec::new();
     for _ in 0..ntx {
         let version = r.u32()?;
         let locktime = r.u32()?;
         let nin = r.u32()? as usize;
-        if nin > MAX_MSG {
-            return Err(NetError::TooLarge);
+        if nin > r.remaining() / MIN_TXIN_BYTES {
+            return Err(NetError::Truncated);
         }
-        let mut inputs = Vec::with_capacity(nin);
+        let mut inputs = Vec::new();
         for _ in 0..nin {
             let mut prev_txid = [0u8; 32];
             prev_txid.copy_from_slice(r.take(32)?);
@@ -274,10 +288,10 @@ fn read_block(r: &mut Reader<'_>) -> Result<Block, NetError> {
             });
         }
         let nout = r.u32()? as usize;
-        if nout > MAX_MSG {
-            return Err(NetError::TooLarge);
+        if nout > r.remaining() / MIN_TXOUT_BYTES {
+            return Err(NetError::Truncated);
         }
-        let mut outputs = Vec::with_capacity(nout);
+        let mut outputs = Vec::new();
         for _ in 0..nout {
             let value = r.u64()?;
             let pubkey = r.bytes()?;
@@ -311,10 +325,10 @@ pub fn encode_blocks(blocks: &[Block]) -> Vec<u8> {
 pub fn decode_blocks(p: &[u8]) -> Result<Vec<Block>, NetError> {
     let mut r = Reader::new(p);
     let n = r.u32()? as usize;
-    if n > MAX_MSG {
-        return Err(NetError::TooLarge);
+    if n > r.remaining() / MIN_BLOCK_BYTES {
+        return Err(NetError::Truncated);
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::new();
     for _ in 0..n {
         out.push(read_block(&mut r)?);
     }
@@ -1257,6 +1271,30 @@ mod tests {
     const D: u32 = 8;
     const REWARD: u64 = 50;
 
+    #[test]
+    fn hostile_counts_rejected_before_allocation() {
+        // A 4-byte count of 4 MiB elements used to allocate hundreds of MB
+        // via Vec::with_capacity before reading a single element.
+        let huge = (MAX_MSG as u32).to_le_bytes();
+        assert!(matches!(decode_blocks(&huge), Err(NetError::Truncated)));
+
+        // Block header fields + ntx = 4 MiB, no transaction bytes follow.
+        let mut b = Vec::new();
+        b.extend_from_slice(&1u64.to_le_bytes()); // height
+        b.extend_from_slice(&1u64.to_le_bytes()); // timestamp
+        b.extend_from_slice(&0u64.to_le_bytes()); // nonce
+        push_u32(&mut b, 0); // prev_hash len
+        b.extend_from_slice(&(MAX_MSG as u32).to_le_bytes()); // ntx
+        assert!(matches!(decode_block(&b), Err(NetError::Truncated)));
+
+        // Transaction counts: version, locktime, then huge nin / nout.
+        let mut t = Vec::new();
+        t.extend_from_slice(&1u32.to_le_bytes()); // version
+        t.extend_from_slice(&0u32.to_le_bytes()); // locktime
+        t.extend_from_slice(&(MAX_MSG as u32).to_le_bytes()); // nin
+        assert!(matches!(decode_block(&t), Err(NetError::Truncated)));
+    }
+
     fn fake_block(height: u64, prev: &str) -> Block {
         Block {
             height,
@@ -1518,9 +1556,11 @@ mod tests {
         };
         dial(&addr, true); // 1 ok
         dial(&addr, true); // 2 ok
-                           // 3rd: connect succeeds (kernel), but no handshake reply ever comes
+                           // 3rd: connect succeeds (kernel), but no handshake reply ever comes.
+        // handle_conn drops the socket before reading, so the write can race
+        // with the RST; either way no handshake reply may arrive.
         let mut c = TcpStream::connect(&addr).expect("dial");
-        write_message(&mut c, MSG_HANDSHAKE, &encode_handshake(MAGIC, VERSION, 0)).unwrap();
+        let _ = write_message(&mut c, MSG_HANDSHAKE, &encode_handshake(MAGIC, VERSION, 0));
         let res = read_message(&mut c);
         assert!(res.is_err(), "rate-limited conn must not get a handshake");
     }

@@ -187,6 +187,9 @@ impl<'a> Reader<'a> {
     fn new(b: &'a [u8]) -> Self {
         Self { b, pos: 0 }
     }
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.pos)
+    }
     fn take(&mut self, n: usize) -> Result<&'a [u8], NetError> {
         if self.pos + n > self.b.len() {
             return Err(NetError::Truncated);
@@ -212,10 +215,11 @@ impl<'a> Reader<'a> {
         let version = self.u32()?;
         let locktime = self.u32()?;
         let nin = self.u32()? as usize;
-        if nin > MAX_MSG {
-            return Err(NetError::TooLarge);
+        // 32-byte prev_txid + 4-byte vout + 4-byte signature length per input
+        if nin > self.remaining() / 40 {
+            return Err(NetError::Truncated);
         }
-        let mut inputs = Vec::with_capacity(nin);
+        let mut inputs = Vec::new();
         for _ in 0..nin {
             let mut prev_txid = [0u8; 32];
             prev_txid.copy_from_slice(self.take(32)?);
@@ -228,10 +232,11 @@ impl<'a> Reader<'a> {
             });
         }
         let nout = self.u32()? as usize;
-        if nout > MAX_MSG {
-            return Err(NetError::TooLarge);
+        // 8-byte value + 4-byte pubkey length per output
+        if nout > self.remaining() / 12 {
+            return Err(NetError::Truncated);
         }
-        let mut outputs = Vec::with_capacity(nout);
+        let mut outputs = Vec::new();
         for _ in 0..nout {
             let value = self.u64()?;
             let pubkey = self.bytes()?;
@@ -273,6 +278,28 @@ mod tests {
 
     const D: u32 = 8;
     const REWARD: u64 = 50;
+
+    #[test]
+    fn hostile_tx_counts_rejected_before_allocation() {
+        let mut t = Vec::new();
+        t.extend_from_slice(&1u32.to_le_bytes()); // version
+        t.extend_from_slice(&0u32.to_le_bytes()); // locktime
+        t.extend_from_slice(&(MAX_MSG as u32).to_le_bytes()); // nin
+        assert!(matches!(
+            decode_tx(&t),
+            Err(NetError::Truncated)
+        ));
+
+        let mut t = Vec::new();
+        t.extend_from_slice(&1u32.to_le_bytes()); // version
+        t.extend_from_slice(&0u32.to_le_bytes()); // locktime
+        t.extend_from_slice(&0u32.to_le_bytes()); // nin
+        t.extend_from_slice(&(MAX_MSG as u32).to_le_bytes()); // nout
+        assert!(matches!(
+            decode_tx(&t),
+            Err(NetError::Truncated)
+        ));
+    }
 
     /// Mine one real block paying `kp`, return (state, block).
     fn one_block(kp: &pqbit_core::KeyPair) -> (ChainState, crate::chain::Block) {
