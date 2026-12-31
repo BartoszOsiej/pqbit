@@ -613,8 +613,13 @@ impl NodeState {
 
     /// Store a block that does not extend our tip (a fork sibling). These are
     /// kept so a longest-chain switch can re-apply them later without a re-fetch.
+    /// Bounded by MAX_FORK_BLOCKS: beyond the cap, new siblings are dropped
+    /// rather than growing the store without limit.
     fn stash_block(&self, b: &Block) {
         let mut store = self.blocks.lock().expect("store poisoned");
+        if store.len() >= MAX_FORK_BLOCKS {
+            return;
+        }
         if !store.iter().any(|x| x.hash() == b.hash()) {
             store.push(b.clone());
         }
@@ -623,27 +628,37 @@ impl NodeState {
     /// Validate + apply one incoming block.
     ///
     /// Fork choice (v1, honest): a block is applied when it extends our tip.
-    /// A sibling at the same height is stashed. A block TALLER than our tip
-    /// by more than 1 triggers a REORG: we roll our chain back to the fork
-    /// point and re-apply the incoming branch — standard longest-chain rule.
-    /// The UTXO set is rebuilt by replaying blocks (no undo log yet: honest,
-    /// simple, correct; the store is small on testnet).
+    /// A sibling at the same height is stashed (PoW-checked and bounded).
+    /// A block TALLER than our tip by more than 1 triggers a REORG: we roll
+    /// our chain back to the fork point and re-apply the incoming branch —
+    /// standard longest-chain rule. The UTXO set is rebuilt by replaying
+    /// blocks (no undo log yet: honest, simple, correct; the store is bounded
+    /// on testnet).
     pub fn apply_incoming(&self, incoming: &Block) -> Result<(), NetError> {
-        let mut chain = self.chain.lock().expect("chain poisoned");
-        if incoming.height <= chain.tip_height {
+        let (tip_height, tip_hash, difficulty) = {
+            let chain = self.chain.lock().expect("chain poisoned");
+            (chain.tip_height, chain.tip_hash.clone(), chain.difficulty)
+        };
+        // Cheap PoW gate BEFORE touching any shared state: forged siblings and
+        // push floods must cost the sender real work, not just a TCP connect.
+        if !incoming.meets_target(difficulty) {
+            return Err(NetError::BadBlock(NodeError::BadPoW));
+        }
+        if incoming.height <= tip_height {
             // same height, different hash → fork sibling: stash it
-            if incoming.height == chain.tip_height && incoming.hash() != chain.tip_hash {
-                drop(chain);
+            if incoming.height == tip_height && incoming.hash() != tip_hash {
                 self.stash_block(incoming);
             }
             return Ok(());
         }
-        if incoming.prev_hash == chain.tip_hash {
+        if incoming.prev_hash == tip_hash {
             // clean extension
-            chain
-                .apply_block(incoming, self.reward)
-                .map_err(NetError::BadBlock)?;
-            drop(chain);
+            {
+                let mut chain = self.chain.lock().expect("chain poisoned");
+                chain
+                    .apply_block(incoming, self.reward)
+                    .map_err(NetError::BadBlock)?;
+            }
             self.blocks
                 .lock()
                 .expect("store poisoned")
@@ -654,7 +669,11 @@ impl NodeState {
         // rule, v1: the incoming branch must already be fully known in our
         // store (stashed earlier, chained back to genesis). If so, it is
         // STRICTLY LONGER than our tip (height > tip_height) → reorg.
-        drop(chain);
+        // A gap larger than the bounded store cannot have all ancestors known.
+        if incoming.height - tip_height > MAX_FORK_BLOCKS as u64 {
+            self.stash_block(incoming);
+            return Ok(());
+        }
         let store = self.blocks.lock().expect("store poisoned");
         let mut branch: Vec<Block> = vec![incoming.clone()];
         let mut complete = false;
@@ -676,10 +695,6 @@ impl NodeState {
         }
         drop(store);
         // REORG: replay the incoming branch from genesis with OUR difficulty
-        let difficulty = {
-            let chain = self.chain.lock().expect("chain poisoned");
-            chain.difficulty
-        };
         let mut fresh = ChainState::new(difficulty);
         let mut ordered = branch.clone();
         ordered.reverse(); // genesis-side first
@@ -1964,5 +1979,51 @@ mod tests {
         assert!(matches!(err, NetError::BadBlock(_)));
         assert_eq!(b.best_height(), 0);
         assert!(b.blocks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn forged_sibling_rejected_and_fork_store_bounded() {
+        use pqbit_core::generate_pq_keypair;
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
+        let mut st0 = ChainState::new(D);
+        let b1 = {
+            let blk = Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![crate::chain::coinbase(
+                    kp.public_key.bytes.clone(),
+                    REWARD,
+                    1,
+                )],
+                nonce: 0,
+            };
+            let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
+            st0.apply_block(&mined, REWARD).expect("apply");
+            mined
+        };
+        let n = node_with(st0, vec![b1], "10.0.0.22:18444");
+
+        // No PoW: rejected before touching the store.
+        let junk = fake_block(1, "deadbeef");
+        assert!(matches!(n.apply_incoming(&junk), Err(NetError::BadBlock(_))));
+        assert_eq!(n.blocks.lock().unwrap().len(), 1);
+
+        // Valid-PoW siblings still cannot grow the store past MAX_FORK_BLOCKS.
+        for ts in 0..(MAX_FORK_BLOCKS + 10) {
+            // empty tx list keeps the PoW preimage tiny (this test exercises
+            // the PoW gate + store cap, not transaction validation)
+            let blk = Block {
+                height: 1,
+                prev_hash: "deadbeef".into(),
+                timestamp: 1_700_000_000 + ts as u64,
+                transactions: vec![],
+                nonce: 0,
+            };
+            let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
+            n.apply_incoming(&mined).expect("valid PoW sibling");
+        }
+        assert_eq!(n.blocks.lock().unwrap().len(), MAX_FORK_BLOCKS);
+        assert_eq!(n.best_height(), 1);
     }
 }
