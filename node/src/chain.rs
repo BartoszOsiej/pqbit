@@ -90,6 +90,43 @@ pub fn coinbase(pubkey: Vec<u8>, reward: u64, height: u64) -> Transaction {
 /// ML-DSA-44 verifying key size in bytes (FIPS 204). Outputs must commit a
 /// well-formed PQ key or the funds would be permanently unspendable.
 pub const ML_DSA_44_PK_BYTES: usize = 1312;
+/// ML-DSA-44 signature size in bytes (FIPS 204) — 37.8x a 64-byte Schnorr sig.
+#[allow(dead_code)] // weight-model reference constant, asserted in tests
+pub const ML_DSA_44_SIG_BYTES: usize = 2420;
+/// Schnorr / ECDSA signature size for comparison (not supported by pqbit).
+#[allow(dead_code)]
+pub const LEGACY_SIG_BYTES: usize = 64;
+
+/// PQ weight unit = one encoded wire byte (DRAFT v0.1, open question #2 in
+/// GENESIS.md). Unlike Bitcoin's 4x non-witness discount, pqbit has no legacy
+/// witness discount: a 2420-byte ML-DSA signature costs its full 2420 units.
+/// 1,000,000 units keeps an encoded block far below the 4 MiB wire frame while
+/// bounding per-block PQ verification CPU.
+pub const MAX_BLOCK_WEIGHT: usize = 1_000_000;
+/// Per-transaction weight cap (bounds ML-DSA verification work per tx).
+pub const MAX_TX_WEIGHT: usize = 64_000;
+
+/// Encoded wire size of one transaction (weight in bytes).
+pub fn tx_weight(tx: &Transaction) -> usize {
+    4 + 4 + 4 + 4 // version, locktime, nin, nout
+        + tx
+            .inputs
+            .iter()
+            .map(|i| 32 + 4 + 4 + i.signature.len())
+            .sum::<usize>()
+        + tx
+            .outputs
+            .iter()
+            .map(|o| 8 + 4 + o.pubkey.len())
+            .sum::<usize>()
+}
+
+/// Encoded wire size of one block (weight in bytes).
+pub fn block_weight(b: &Block) -> usize {
+    8 + 8 + 8 + 4 + 4 // height, timestamp, nonce, prev_hash len, ntx
+        + b.prev_hash.len()
+        + b.transactions.iter().map(tx_weight).sum::<usize>()
+}
 
 /// Errors the node can surface.
 #[derive(Debug, PartialEq)]
@@ -101,6 +138,7 @@ pub enum NodeError {
     DoubleSpend,
     UnknownUtxo,
     BadPubKey,
+    TooHeavy,
 }
 
 impl std::fmt::Display for NodeError {
@@ -113,6 +151,7 @@ impl std::fmt::Display for NodeError {
             NodeError::DoubleSpend => "UTXO spent twice or output collides",
             NodeError::UnknownUtxo => "input references unknown UTXO",
             NodeError::BadPubKey => "output pubkey is not an ML-DSA-44 key",
+            NodeError::TooHeavy => "tx or block exceeds PQ weight budget",
         };
         f.write_str(s)
     }
@@ -186,6 +225,10 @@ impl ChainState {
         // 2. PoW
         if !block.meets_target(self.difficulty) {
             return Err(NodeError::BadPoW);
+        }
+        // 2b. PQ weight budget (bounds both frame size and verify CPU)
+        if block_weight(block) > MAX_BLOCK_WEIGHT {
+            return Err(NodeError::TooHeavy);
         }
         // 3. transactions into an uncommitted delta
         let mut delta: HashMap<UtxoKey, Option<UtxoVal>> = HashMap::new();
@@ -271,6 +314,9 @@ fn validate_tx_io(
     tx: &Transaction,
     lookup: impl Fn(&UtxoKey) -> Option<UtxoVal>,
 ) -> Result<(), NodeError> {
+    if tx_weight(tx) > MAX_TX_WEIGHT {
+        return Err(NodeError::TooHeavy);
+    }
     let sighash = tx.sighash();
     let mut input_sum = 0u64;
     for txin in &tx.inputs {
@@ -681,5 +727,77 @@ mod tests {
         assert_eq!(st.apply_block(&blk, 50), Err(NodeError::BadPubKey));
         assert_eq!(st.tip_height, 0);
         assert!(st.utxos.is_empty());
+    }
+
+    #[test]
+    fn pq_weight_budget_measured_with_real_ml_dsa_signatures() {
+        use pqbit_core::{sign_pq, TxIn, TxOut};
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        assert_eq!(kp.public_key.bytes.len(), ML_DSA_44_PK_BYTES);
+
+        let mut tx = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: [0x11; 32],
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 1,
+                pubkey: kp.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        tx.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &kp.secret_key.bytes, &tx.sighash()).unwrap();
+        assert_eq!(tx.inputs[0].signature.len(), ML_DSA_44_SIG_BYTES);
+        assert_eq!(
+            ML_DSA_44_SIG_BYTES * 100 / LEGACY_SIG_BYTES,
+            3781,
+            "ML-DSA-44 sig is 37.8x a Schnorr sig"
+        );
+
+        let legacy = Transaction {
+            inputs: vec![TxIn {
+                signature: vec![0u8; LEGACY_SIG_BYTES],
+                ..tx.inputs[0].clone()
+            }],
+            outputs: vec![TxOut {
+                pubkey: vec![0u8; 32],
+                ..tx.outputs[0].clone()
+            }],
+            ..tx.clone()
+        };
+        println!(
+            "pqbit weight: 1-in/1-out ML-DSA-44 = {} WU vs legacy 64B/32B = {} WU ({:.1}x)",
+            tx_weight(&tx),
+            tx_weight(&legacy),
+            tx_weight(&tx) as f64 / tx_weight(&legacy) as f64
+        );
+        assert!(tx_weight(&tx) > 20 * tx_weight(&legacy));
+
+        // Overweight tx (too many PQ outputs) is rejected by validate_spend.
+        let mut fat = tx.clone();
+        for _ in 0..50 {
+            fat.outputs.push(TxOut {
+                value: 0,
+                pubkey: vec![0xAB; ML_DSA_44_PK_BYTES],
+            });
+        }
+        let mut st = ChainState::new(D);
+        assert_eq!(st.validate_spend(&fat), Err(NodeError::TooHeavy));
+
+        // Overweight block (400 real-weight spends > 1,000,000 WU) is rejected.
+        let mut blk = mine_next(&st, kp.public_key.bytes.clone(), 50);
+        let cb = blk.transactions.remove(0);
+        blk.transactions.push(cb);
+        for _ in 0..400 {
+            blk.transactions.push(tx.clone());
+        }
+        assert!(block_weight(&blk) > MAX_BLOCK_WEIGHT);
+        assert!(block_weight(&blk) < 4 * 1024 * 1024);
+        let blk = mine_block(Block { nonce: 0, ..blk }, D, 10_000_000).unwrap();
+        assert_eq!(st.apply_block(&blk, 50), Err(NodeError::TooHeavy));
+        assert_eq!(st.tip_height, 0);
     }
 }

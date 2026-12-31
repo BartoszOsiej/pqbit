@@ -39,7 +39,7 @@ Proposed by: Hartwell Labs (Bartosz Osiej, founder) · 2026-09-20
 ## 4. Open questions (we are wrong about something — help find what)
 
 1. **PoW algorithm.** CPU-friendly maximizes early distribution but botnets exist; ASIC-resistant claims age badly. Leaning memory-hard, not ASIC-*proof* — nothing is.
-2. **Block size / PQ weight budget.** ML-DSA sigs are ~37× larger than Schnorr. Compact blocks + UTXO commitments help, but the right block weight unit is an open modeling problem.
+2. **Block size / PQ weight budget.** ML-DSA sigs are ~37× larger than Schnorr. Compact blocks + UTXO commitments help, but the right block weight unit is an open modeling problem. *Draft v0.1 implemented in `node/src/chain.rs`: 1 WU = 1 encoded wire byte, `MAX_TX_WEIGHT = 64_000`, `MAX_BLOCK_WEIGHT = 1_000_000` (no witness discount). Measured on real ML-DSA-44 signatures: 2420 B sig (37.8× 64 B Schnorr), 1-in/1-out tx 3800 WU vs 164 WU legacy (23.2×). Final genesis constant still open for review.*
 3. **5 vs 10 minute blocks.** Shorter = faster confirmations, more orphan risk. Testnet will decide.
 4. **SLH-DSA rollout.** Day-one alt output type, or ML-DSA-only at genesis with SLH-DSA added by soft-flag later? (Leaning: day one — "born safe" should not have an asterisk.)
 
