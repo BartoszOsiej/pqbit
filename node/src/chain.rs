@@ -87,6 +87,10 @@ pub fn coinbase(pubkey: Vec<u8>, reward: u64, height: u64) -> Transaction {
     }
 }
 
+/// ML-DSA-44 verifying key size in bytes (FIPS 204). Outputs must commit a
+/// well-formed PQ key or the funds would be permanently unspendable.
+pub const ML_DSA_44_PK_BYTES: usize = 1312;
+
 /// Errors the node can surface.
 #[derive(Debug, PartialEq)]
 pub enum NodeError {
@@ -96,6 +100,7 @@ pub enum NodeError {
     BadSignature,
     DoubleSpend,
     UnknownUtxo,
+    BadPubKey,
 }
 
 impl std::fmt::Display for NodeError {
@@ -103,21 +108,39 @@ impl std::fmt::Display for NodeError {
         let s = match self {
             NodeError::BadPrevHash => "prev_hash does not chain",
             NodeError::BadPoW => "block does not meet PoW target",
-            NodeError::Overspend => "outputs exceed inputs",
+            NodeError::Overspend => "outputs exceed inputs or value overflows u64",
             NodeError::BadSignature => "PQ signature invalid",
-            NodeError::DoubleSpend => "UTXO spent twice",
+            NodeError::DoubleSpend => "UTXO spent twice or output collides",
             NodeError::UnknownUtxo => "input references unknown UTXO",
+            NodeError::BadPubKey => "output pubkey is not an ML-DSA-44 key",
         };
         f.write_str(s)
     }
 }
 impl std::error::Error for NodeError {}
 
+/// key: (txid_hex, vout) -> value + pubkey
+pub type UtxoKey = (String, u32);
+pub type UtxoVal = (u64, Vec<u8>);
+
+/// Look up a UTXO in an uncommitted block delta over the committed set.
+/// `None` in the delta means "spent by an earlier tx in this block".
+fn get_utxo(
+    base: &HashMap<UtxoKey, UtxoVal>,
+    delta: &HashMap<UtxoKey, Option<UtxoVal>>,
+    key: &UtxoKey,
+) -> Option<UtxoVal> {
+    if let Some(entry) = delta.get(key) {
+        return entry.clone();
+    }
+    base.get(key).cloned()
+}
+
 /// The UTXO set + chain tip state.
 #[derive(Default, Clone)]
 pub struct ChainState {
     /// key: (txid_hex, vout) -> value + pubkey
-    pub utxos: HashMap<(String, u32), (u64, Vec<u8>)>,
+    pub utxos: HashMap<UtxoKey, UtxoVal>,
     pub tip_height: u64,
     pub tip_hash: String,
     pub total_supply: u64,
@@ -137,8 +160,7 @@ impl ChainState {
         self.utxos
             .values()
             .filter(|(_, pk)| pk.as_slice() == pubkey)
-            .map(|(v, _)| *v)
-            .sum()
+            .fold(0u64, |acc, (v, _)| acc.saturating_add(*v))
     }
 
     /// (txid, vout, value) list of UTXOs owned by `pubkey`.
@@ -151,6 +173,11 @@ impl ChainState {
     }
 
     /// Append a validated block: PoW, chaining, coinbase, every spend PQ-verified.
+    ///
+    /// All transaction checks run against a local UTXO delta first and are
+    /// committed only when the entire block is valid. A single bad transaction
+    /// can never leave `self` partially mutated. All value sums use checked
+    /// arithmetic: release-mode `u64` wrapping would let a crafted tx mint.
     pub fn apply_block(&mut self, block: &Block, reward: u64) -> Result<(), NodeError> {
         // 1. chaining
         if block.height != self.tip_height + 1 || block.prev_hash != self.tip_hash {
@@ -160,29 +187,45 @@ impl ChainState {
         if !block.meets_target(self.difficulty) {
             return Err(NodeError::BadPoW);
         }
-        // 3. transactions
+        // 3. transactions into an uncommitted delta
+        let mut delta: HashMap<UtxoKey, Option<UtxoVal>> = HashMap::new();
         let mut minted = 0u64;
         for (idx, tx) in block.transactions.iter().enumerate() {
             if idx == 0 {
                 // coinbase: no inputs to verify, mints reward
                 let out = tx.outputs.first().ok_or(NodeError::Overspend)?;
+                if out.pubkey.len() != ML_DSA_44_PK_BYTES {
+                    return Err(NodeError::BadPubKey);
+                }
                 minted = out.value;
                 if minted > reward {
                     return Err(NodeError::Overspend);
                 }
+                let key = (hex::encode(tx.sighash()), 0u32);
+                if get_utxo(&self.utxos, &delta, &key).is_some() {
+                    return Err(NodeError::DoubleSpend);
+                }
+                delta.insert(key, Some((out.value, out.pubkey.clone())));
             } else {
-                self.apply_spend(tx)?;
+                self.apply_spend(tx, &mut delta)?;
             }
         }
-        // 4. commit coinbase output
-        if let Some(cb) = block.transactions.first() {
-            if let Some(out) = cb.outputs.first() {
-                let txid = hex::encode(cb.sighash());
-                self.utxos
-                    .insert((txid, 0u32), (out.value, out.pubkey.clone()));
+        let new_supply = self
+            .total_supply
+            .checked_add(minted)
+            .ok_or(NodeError::Overspend)?;
+        // 4. atomic commit
+        for (k, v) in delta {
+            match v {
+                Some(val) => {
+                    self.utxos.insert(k, val);
+                }
+                None => {
+                    self.utxos.remove(&k);
+                }
             }
         }
-        self.total_supply += minted;
+        self.total_supply = new_supply;
         self.tip_height = block.height;
         self.tip_hash = block.hash();
         Ok(())
@@ -192,70 +235,69 @@ impl ChainState {
     /// UTXO set (no mutation). Used by the mempool before admitting a tx;
     /// the state-changing path is `apply_spend`.
     pub fn validate_spend(&self, tx: &Transaction) -> Result<(), NodeError> {
-        let sighash = tx.sighash();
-        let mut input_sum = 0u64;
-        for txin in &tx.inputs {
-            let key = (hex::encode(txin.prev_txid), txin.vout);
-            let (value, pubkey) = self
-                .utxos
-                .get(&key)
-                .cloned()
-                .ok_or(NodeError::UnknownUtxo)?;
-            let ok = verify_pq(SigAlgo::MlDsa44, &pubkey, &sighash, &txin.signature)
-                .map_err(|_| NodeError::BadSignature)?;
-            if !ok {
-                return Err(NodeError::BadSignature);
-            }
-            input_sum += value;
-        }
-        let output_sum: u64 = tx.outputs.iter().map(|o| o.value).sum();
-        if output_sum > input_sum {
-            return Err(NodeError::Overspend);
-        }
-        Ok(())
+        validate_tx_io(tx, |key| self.utxos.get(key).cloned())
     }
 
-    /// Verify and apply one spend transaction against the UTXO set.
-    fn apply_spend(&mut self, tx: &Transaction) -> Result<(), NodeError> {
+    /// Verify one spend transaction against `base` + uncommitted `delta`.
+    fn apply_spend(
+        &self,
+        tx: &Transaction,
+        delta: &mut HashMap<UtxoKey, Option<UtxoVal>>,
+    ) -> Result<(), NodeError> {
+        validate_tx_io(tx, |key| get_utxo(&self.utxos, delta, key))?;
         let sighash = tx.sighash();
-        let mut spent_keys = Vec::new();
-        let mut input_sum = 0u64;
-
         for txin in &tx.inputs {
             let key = (hex::encode(txin.prev_txid), txin.vout);
-            let (value, pubkey) = self
-                .utxos
-                .get(&key)
-                .cloned()
-                .ok_or(NodeError::UnknownUtxo)?;
-            // post-quantum authorization: ML-DSA-44 over the sighash
-            let ok = verify_pq(SigAlgo::MlDsa44, &pubkey, &sighash, &txin.signature)
-                .map_err(|_| NodeError::BadSignature)?;
-            if !ok {
-                return Err(NodeError::BadSignature);
-            }
-            spent_keys.push(key);
-            input_sum += value;
-        }
-
-        let output_sum: u64 = tx.outputs.iter().map(|o| o.value).sum();
-        if output_sum > input_sum {
-            return Err(NodeError::Overspend);
-        }
-
-        // remove spent, add change outputs
-        for k in spent_keys {
-            if self.utxos.remove(&k).is_none() {
+            if delta.get(&key) == Some(&None) {
                 return Err(NodeError::DoubleSpend);
             }
+            delta.insert(key, None);
         }
         let txid = hex::encode(sighash);
         for (i, out) in tx.outputs.iter().enumerate() {
-            self.utxos
-                .insert((txid.clone(), i as u32), (out.value, out.pubkey.clone()));
+            let key = (txid.clone(), i as u32);
+            if get_utxo(&self.utxos, delta, &key).is_some() {
+                return Err(NodeError::DoubleSpend);
+            }
+            delta.insert(key, Some((out.value, out.pubkey.clone())));
         }
         Ok(())
     }
+}
+
+/// Value-overflow-safe, PQ-verified validation of a transaction's inputs and
+/// outputs. `lookup` abstracts the committed set vs. an in-block delta.
+fn validate_tx_io(
+    tx: &Transaction,
+    lookup: impl Fn(&UtxoKey) -> Option<UtxoVal>,
+) -> Result<(), NodeError> {
+    let sighash = tx.sighash();
+    let mut input_sum = 0u64;
+    for txin in &tx.inputs {
+        let key = (hex::encode(txin.prev_txid), txin.vout);
+        let (value, pubkey) = lookup(&key).ok_or(NodeError::UnknownUtxo)?;
+        let ok = verify_pq(SigAlgo::MlDsa44, &pubkey, &sighash, &txin.signature)
+            .map_err(|_| NodeError::BadSignature)?;
+        if !ok {
+            return Err(NodeError::BadSignature);
+        }
+        input_sum = input_sum
+            .checked_add(value)
+            .ok_or(NodeError::Overspend)?;
+    }
+    let mut output_sum = 0u64;
+    for out in &tx.outputs {
+        if out.pubkey.len() != ML_DSA_44_PK_BYTES {
+            return Err(NodeError::BadPubKey);
+        }
+        output_sum = output_sum
+            .checked_add(out.value)
+            .ok_or(NodeError::Overspend)?;
+    }
+    if output_sum > input_sum {
+        return Err(NodeError::Overspend);
+    }
+    Ok(())
 }
 
 /// Simple miner: increment nonce until target met.
@@ -478,5 +520,166 @@ mod tests {
         let blk2 = mine_block(blk2, D, 10_000_000).unwrap();
         let res = st.apply_block(&blk2, 50);
         assert_eq!(res, Err(NodeError::UnknownUtxo));
+    }
+
+    #[test]
+    fn u64_overflow_cannot_mint_money() {
+        use pqbit_core::{sign_pq, TxIn, TxOut};
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        // Two synthetic UTXOs of u64::MAX each: summing inputs used to wrap
+        // to 0 in release mode, freeing an arbitrary output.
+        let fake_txid = "11".repeat(32);
+        st.utxos.insert(
+            (fake_txid.clone(), 0),
+            (u64::MAX, a.public_key.bytes.clone()),
+        );
+        st.utxos
+            .insert(("22".repeat(32), 0), (u64::MAX, a.public_key.bytes.clone()));
+
+        let mut tx = Transaction {
+            version: 1,
+            inputs: vec![
+                TxIn {
+                    prev_txid: [0x11; 32],
+                    vout: 0,
+                    signature: vec![],
+                },
+                TxIn {
+                    prev_txid: [0x22; 32],
+                    vout: 0,
+                    signature: vec![],
+                },
+            ],
+            outputs: vec![TxOut {
+                value: 100,
+                pubkey: a.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        tx.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &a.secret_key.bytes, &tx.sighash()).unwrap();
+        tx.inputs[1].signature = tx.inputs[0].signature.clone();
+        assert_eq!(st.validate_spend(&tx), Err(NodeError::Overspend));
+
+        // Output-side overflow: two u64::MAX outputs wrap to well below input.
+        let mut st2 = ChainState::new(D);
+        st2.utxos
+            .insert((fake_txid, 0), (u64::MAX, a.public_key.bytes.clone()));
+        let mut tx2 = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: [0x11; 32],
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![
+                TxOut {
+                    value: u64::MAX,
+                    pubkey: a.public_key.bytes.clone(),
+                },
+                TxOut {
+                    value: u64::MAX,
+                    pubkey: a.public_key.bytes.clone(),
+                },
+            ],
+            locktime: 0,
+        };
+        tx2.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &a.secret_key.bytes, &tx2.sighash()).unwrap();
+        assert_eq!(st2.validate_spend(&tx2), Err(NodeError::Overspend));
+        assert_eq!(st2.utxos.len(), 1, "rejected tx must not mutate UTXO set");
+    }
+
+    #[test]
+    fn invalid_block_leaves_utxo_set_untouched() {
+        use pqbit_core::{sign_pq, TxIn, TxOut};
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        let blk1 = mine_next(&st, a.public_key.bytes.clone(), 50);
+        st.apply_block(&blk1, 50).unwrap();
+        let before = st.utxos.clone();
+
+        // First tx legitimately spends coinbase 50 -> 40; second tx is garbage
+        // (bad signature). Block must be rejected atomically: coinbase UTXO
+        // still exists, tip unchanged, no 40-sat output left behind.
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: [0u8; 32],
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 40,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        // coinbase txid is its sighash, not all zeroes — point to the real one
+        let cb_txid = hex::encode(blk1.transactions[0].sighash());
+        let cb_bytes = hex::decode(&cb_txid).unwrap();
+        spend.inputs[0].prev_txid.copy_from_slice(&cb_bytes);
+        spend.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &a.secret_key.bytes, &spend.sighash()).unwrap();
+
+        // `bad` spends the output created by `spend` inside the same block
+        // (present only in the uncommitted delta) with a corrupted signature.
+        let mut bad = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: hex::decode(hex::encode(spend.sighash()))
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 30,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        bad.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &b.secret_key.bytes, &bad.sighash()).unwrap();
+        bad.inputs[0].signature[0] ^= 0xFF;
+
+        let blk2 = Block {
+            height: 2,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_000_100,
+            transactions: vec![
+                coinbase(a.public_key.bytes.clone(), 50, 2),
+                spend,
+                bad,
+            ],
+            nonce: 0,
+        };
+        let blk2 = mine_block(blk2, D, 10_000_000).unwrap();
+        assert_eq!(st.apply_block(&blk2, 50), Err(NodeError::BadSignature));
+        assert_eq!(st.utxos, before, "UTXO set must be unchanged on bad block");
+        assert_eq!(st.tip_height, 1);
+        assert_eq!(st.total_supply, 50);
+    }
+
+    #[test]
+    fn coinbase_must_commit_valid_pq_key() {
+        let mut st = ChainState::new(D);
+        let mut blk = mine_next(&st, vec![0xAB; 10], 50);
+        // re-mine after shrinking payload so PoW stays valid
+        blk = mine_block(
+            Block {
+                nonce: 0,
+                ..blk
+            },
+            D,
+            10_000_000,
+        )
+        .unwrap();
+        assert_eq!(st.apply_block(&blk, 50), Err(NodeError::BadPubKey));
+        assert_eq!(st.tip_height, 0);
+        assert!(st.utxos.is_empty());
     }
 }
