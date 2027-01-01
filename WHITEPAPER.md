@@ -10,7 +10,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > are explicitly undecided. The PoW function is settled on SHA-256d, the target
 > block interval on 5 minutes, the weight budget constants are final, and
 > SLH-DSA verification cost is measured (§4). Everything below is verifiable by
-> running `cargo test --release` (89/89 tests) and inspecting the code.
+> running `cargo test --release` (91/91 tests) and inspecting the code.
 
 ---
 
@@ -311,8 +311,13 @@ mining node and its P2P threads.
   than the victim package, so free/low-fee churn cannot displace paying
   transactions; a tie is rejected (`MempoolError::Full`). Descendant cascade
   keeps `spent`, `created`, and `children` consistent whenever a parent is
-  dropped, evicted, or outspent by a mined tx. RBF, CPFP packages, and a
-  minimum relay feerate remain future policy.
+  dropped, evicted, or outspent by a mined tx. **RBF:** a tx conflicting with
+  pooled prevouts replaces the conflicting tx set plus all its unconfirmed
+  descendants only when its fee is strictly greater than the summed fee of the
+  evicted package; the incoming tx may not spend an output of a tx it evicts.
+  **Minimum relay feerate:** node policy via `serve --min-feerate` (pq-sats per
+  1e6 WU, default 0 on testnet); under-priced txs are rejected with
+  `MempoolError::InsufficientFee`. CPFP packages remain future policy.
 - **Fee policy (v1):** `Mempool::block_package` greedily picks the admissible
   transaction with the highest integer fee density
   (`fee * 1,000,000 / tx_weight`), rechecking UTXO dependencies after every pick
@@ -429,9 +434,9 @@ None of these are finalized.
 
 ## 9. Open problems
 
-1. **Mempool policy:** RBF, CPFP packages, and a minimum relay feerate
-   (chained admission with bounded depth and feerate-based package eviction are
-   implemented).
+1. **Mempool policy:** CPFP packages (chained admission with bounded depth,
+   feerate-based package eviction, RBF with a strict package-fee bump, and an
+   optional minimum relay feerate are implemented).
 2. **State commitments:** UTXO commitments / accumulator design to let light
    clients verify state without downloading full history.
 3. **Formal review:** the core is MIT-licensed and test-covered but has **not**

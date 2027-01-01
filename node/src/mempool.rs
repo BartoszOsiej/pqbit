@@ -22,8 +22,11 @@
 //! re-checking dependencies after every pick. A full pool evicts the
 //! lowest-feerate package (tx + unconfirmed descendants) that is not an
 //! ancestor of the incoming tx, and only if the incoming feerate is strictly
-//! higher. Deliberately NOT here yet: RBF/replace-by-fee, child-pays-for-parent
-//! packages, a minimum relay feerate.
+//! higher. Replace-by-fee is supported: a conflicting tx may evict every
+//! conflicting tx and its descendants only when its fee strictly exceeds the
+//! summed fee of that evicted package. Node policy can set a minimum relay
+//! feerate (`set_min_feerate`, CLI `serve --min-feerate`, default 0 on
+//! testnet). Deliberately NOT here yet: child-pays-for-parent packages.
 
 #![allow(dead_code)]
 
@@ -52,6 +55,8 @@ pub struct Mempool {
     created: HashMap<UtxoKey, String>,
     /// parent txid_hex → direct child txids (for cascade eviction).
     children: HashMap<String, Vec<String>>,
+    /// Node policy: minimum fee*1e6/weight accepted for relay (0 = any fee).
+    min_feerate: u128,
 }
 
 #[derive(Debug)]
@@ -67,6 +72,8 @@ pub enum MempoolError {
     /// Pool at MAX_POOL and the incoming tx does not outbid the lowest-feerate
     /// evictable package (or every pooled tx is an ancestor of the incoming tx).
     Full,
+    /// Incoming tx feerate is below the node's minimum relay feerate.
+    InsufficientFee,
 }
 
 impl std::fmt::Display for MempoolError {
@@ -77,6 +84,7 @@ impl std::fmt::Display for MempoolError {
             MempoolError::Conflicting => write!(f, "conflicts with pooled tx"),
             MempoolError::TooDeep => write!(f, "unconfirmed chain too deep"),
             MempoolError::Full => write!(f, "mempool full"),
+            MempoolError::InsufficientFee => write!(f, "fee below minimum relay feerate"),
         }
     }
 }
@@ -91,7 +99,14 @@ impl Mempool {
             spent: HashMap::new(),
             created: HashMap::new(),
             children: HashMap::new(),
+            min_feerate: 0,
         }
+    }
+
+    /// Set the node's minimum relay feerate in pq-sats per 1e6 weight units
+    /// (0 disables the floor; the default keeps zero-fee testnet txs relayable).
+    pub fn set_min_feerate(&mut self, rate: u128) {
+        self.min_feerate = rate;
     }
 
     /// Validate + admit one transaction, including spends of unconfirmed
@@ -107,12 +122,16 @@ impl Mempool {
         }
         // Cheap conflict / parent / depth checks before any PQ verification.
         let mut parents: HashSet<String> = HashSet::new();
+        let mut conflicts: HashSet<String> = HashSet::new();
         let mut overlay: HashMap<UtxoKey, UtxoVal> = HashMap::new();
         let mut depth = 0u8;
         for txin in &tx.inputs {
             let key = (hex::encode(txin.prev_txid), txin.vout);
-            if self.spent.contains_key(&key) {
-                return Err(MempoolError::Conflicting);
+            if let Some(other) = self.spent.get(&key) {
+                // Conflict is checked later as a replace-by-fee candidate; the
+                // input still has to resolve to a chain UTXO or pooled parent
+                // for validation below.
+                conflicts.insert(other.clone());
             }
             if chain.utxos.contains_key(&key) {
                 continue;
@@ -143,10 +162,40 @@ impl Mempool {
         if depth > MAX_CHAIN_DEPTH {
             return Err(MempoolError::TooDeep);
         }
+        // Replace-by-fee: every conflicting pooled tx and all of its
+        // unconfirmed descendants are evicted together. The incoming tx may
+        // not depend on any tx it evicts, and its fee must strictly exceed
+        // the summed fee of the evicted package (anti-churn rule). Its own
+        // fee is known only after PQ validation.
+        let evicted = if conflicts.is_empty() {
+            HashSet::new()
+        } else {
+            let evicted = self.descendant_closure(&conflicts);
+            if parents.iter().any(|p| evicted.contains(p)) {
+                return Err(MempoolError::Conflicting);
+            }
+            evicted
+        };
         // Verify every PQ signature against the prevout's committed pubkey.
         let fee = chain
             .validate_spend_against(tx, &overlay)
             .map_err(MempoolError::Invalid)?;
+        let incoming_rate = Self::feerate(fee, tx_weight(tx));
+        if incoming_rate < self.min_feerate {
+            return Err(MempoolError::InsufficientFee);
+        }
+        if !evicted.is_empty() {
+            let evicted_fee = evicted
+                .iter()
+                .map(|id| self.fees.get(id).copied().unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
+            if fee <= evicted_fee {
+                return Err(MempoolError::Conflicting);
+            }
+        }
+        for victim in &evicted {
+            self.drop_tx(victim);
+        }
 
         // Evict by package feerate, but never an ancestor of the incoming tx:
         // dropping a parent after validation (its overlay is already built)
@@ -154,7 +203,6 @@ impl Mempool {
         // exists in the pool or chain. Evicting an ancestor's descendant is
         // impossible when the ancestor itself is excluded (drop cascades
         // downward), so the whole ancestor closure stays intact.
-        let incoming_rate = Self::feerate(fee, tx_weight(tx));
         let ancestors = self.ancestor_txids(&parents);
         while self.txs.len() >= MAX_POOL {
             // Lowest package feerate wins as victim; ties go to the oldest
@@ -238,6 +286,26 @@ impl Mempool {
             }
         }
         (fee, weight)
+    }
+
+    /// `roots` plus every pooled tx that descends from them (all of which must
+    /// be evicted together when an ancestor is removed).
+    fn descendant_closure(&self, roots: &HashSet<String>) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut stack: Vec<String> = roots.iter().cloned().collect();
+        while let Some(id) = stack.pop() {
+            if !out.insert(id.clone()) {
+                continue;
+            }
+            if let Some(kids) = self.children.get(&id) {
+                for kid in kids {
+                    if !out.contains(kid) {
+                        stack.push(kid.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Transitive unconfirmed ancestors of a tx set (parents, grandparents, …).
@@ -690,11 +758,12 @@ mod tests {
         // recompute nothing: sighash changes only via inputs, so this is the
         // same txid; make it a *different* tx instead by changing output value
         bad.outputs[0].value = 49;
-        // Cheap conflict check runs before PQ verification (anti-DoS), and the
-        // consensus validator still rejects the bad signature itself.
+        // A conflicting tx must pass PQ validation before it can be treated as
+        // an RBF candidate, so the bad signature itself is what rejects it
+        // (the consensus validator agrees).
         assert!(matches!(
             pool.accept(&bad, &st),
-            Err(MempoolError::Conflicting)
+            Err(MempoolError::Invalid(NodeError::BadSignature))
         ));
         assert_eq!(st.validate_spend(&bad), Err(NodeError::BadSignature));
 
@@ -1095,6 +1164,77 @@ mod tests {
         assert_eq!(body[1].sighash(), parent.sighash());
         assert_eq!(body[2].sighash(), child.sighash());
         assert_eq!(body[3].sighash(), grandchild.sighash());
+    }
+
+    #[test]
+    fn min_relay_feerate_rejects_underpriced_txs() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let (st, _) = one_block(&kp);
+        let key = st.utxos.keys().next().unwrap().clone();
+        let zero_fee = spend_utxo(&kp, &key, 50, to.public_key.bytes.clone());
+        let one_fee = spend_utxo(&kp, &key, 49, to.public_key.bytes.clone());
+        let w = tx_weight(&one_fee);
+        let rate_one = Mempool::feerate(1, w);
+
+        // Floor above 1 sat's feerate rejects both txs.
+        let mut pool = Mempool::new();
+        pool.set_min_feerate(rate_one + 1);
+        assert!(matches!(
+            pool.accept(&one_fee, &st),
+            Err(MempoolError::InsufficientFee)
+        ));
+        assert!(pool.is_empty());
+
+        // Floor at exactly 1 sat's feerate rejects fee 0 and accepts fee 1.
+        let mut pool = Mempool::new();
+        pool.set_min_feerate(rate_one);
+        assert!(matches!(
+            pool.accept(&zero_fee, &st),
+            Err(MempoolError::InsufficientFee)
+        ));
+        pool.accept(&one_fee, &st).expect("fee 1 meets the floor");
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn rbf_replaces_conflicting_package_only_with_strictly_higher_fee() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let (st, _) = one_block(&kp);
+        let key = st.utxos.keys().next().unwrap().clone();
+        let mut pool = Mempool::new();
+
+        let parent = spend_utxo(&kp, &key, 49, to.public_key.bytes.clone()); // fee 1
+        let child = spend_utxo(
+            &to,
+            &(hex::encode(parent.sighash()), 0),
+            34,
+            kp.public_key.bytes.clone(),
+        ); // fee 15
+        pool.accept(&parent, &st).expect("parent");
+        pool.accept(&child, &st).expect("child");
+        assert_eq!(pool.len(), 2);
+
+        // Fee 10 does not exceed the evicted package fee (1 + 15 = 16).
+        let too_low = spend_utxo(&kp, &key, 40, to.public_key.bytes.clone());
+        assert!(matches!(
+            pool.accept(&too_low, &st),
+            Err(MempoolError::Conflicting)
+        ));
+        assert_eq!(pool.len(), 2);
+
+        // Fee 20 > 16 replaces the parent and cascades to the child.
+        let replacement = spend_utxo(&kp, &key, 30, kp.public_key.bytes.clone());
+        pool.accept(&replacement, &st)
+            .expect("strictly higher fee replaces");
+        let rid = hex::encode(replacement.sighash());
+        assert_eq!(pool.len(), 1);
+        assert!(pool.txs.contains_key(&rid));
+        assert!(!pool.txs.contains_key(&hex::encode(parent.sighash())));
+        assert!(!pool.txs.contains_key(&hex::encode(child.sighash())));
+        assert!(pool.spent.values().all(|v| v == &rid));
+        assert_eq!(pool.fee_of(&replacement), 20);
     }
 
     #[test]

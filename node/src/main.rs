@@ -170,6 +170,9 @@ enum Cmd {
         /// Extended dump: "value pubkey_hex txid_hex vout" (for `send`)
         #[arg(long, default_value_t = false)]
         extended: bool,
+        /// Minimum relay feerate in pq-sats per 1e6 weight units (0 = any fee)
+        #[arg(long = "min-feerate", default_value_t = 0)]
+        min_feerate: u64,
     },
 }
 
@@ -528,6 +531,7 @@ key signs spends. Re-run with --write to store as files."
             peers_file,
             chain_file,
             status_port,
+            min_feerate,
         } => {
             println!("pqbit-node :: p2p peer (phase 3 — gossip: addr exchange + push/pull)");
             println!(
@@ -609,6 +613,11 @@ key signs spends. Re-run with --write to store as files."
             }
             println!("  peers can : handshake, ping, GetBlocks, GetAddr, push blocks");
 
+            let mut pool = mempool::Mempool::new();
+            pool.set_min_feerate(min_feerate as u128);
+            if min_feerate > 0 {
+                println!("  min relay  : {min_feerate} pq-sats per 1e6 WU");
+            }
             let state = net::NodeState {
                 listen: listen.clone(),
                 reward,
@@ -622,7 +631,7 @@ key signs spends. Re-run with --write to store as files."
                     }
                     None => net::AddrBook::new(),
                 })),
-                pool: std::sync::Arc::new(std::sync::Mutex::new(mempool::Mempool::new())),
+                pool: std::sync::Arc::new(std::sync::Mutex::new(pool)),
                 miner_key: Arc::new(payout_pk.clone()),
                 rate: std::sync::Arc::new(std::sync::Mutex::new(net::RateLimiter::new())),
                 chain_log,
