@@ -7,6 +7,7 @@
 mod chain;
 mod mempool;
 mod net;
+mod persist;
 mod store;
 
 use chain::{mine_block, Block, ChainState};
@@ -122,6 +123,9 @@ enum Cmd {
         /// Persistent peer store file (addr book survives restarts)
         #[arg(long = "peers-file")]
         peers_file: Option<String>,
+        /// Crash-safe append-only block log (chain survives restarts)
+        #[arg(long = "chain-file")]
+        chain_file: Option<String>,
         /// Serve a read-only JSON status endpoint on 127.0.0.1:PORT (explorer-lite)
         #[arg(long = "status-port")]
         status_port: Option<u16>,
@@ -475,6 +479,7 @@ key signs spends. Re-run with --write to store as files."
             dump_utxos,
             extended,
             peers_file,
+            chain_file,
             status_port,
         } => {
             println!("pqbit-node :: p2p peer (phase 3 — gossip: addr exchange + push/pull)");
@@ -489,9 +494,32 @@ key signs spends. Re-run with --write to store as files."
                 Some(h) => hex::decode(h).expect("payout hex"),
                 None => kp.public_key.bytes.clone(),
             };
-            let store: std::sync::Arc<std::sync::Mutex<store::BlockStore>> = std::sync::Arc::new(
-                std::sync::Mutex::new(store::BlockStore::new()),
-            );
+            // Boot replay: if a chain file exists, validate every stored block
+            // through the full consensus path, rebuilding UTXOs + undo log.
+            let mut loaded_blocks: Vec<chain::Block> = Vec::new();
+            let log_opt: Option<persist::BlockLog> = match &chain_file {
+                Some(p) => {
+                    let path = std::path::Path::new(p);
+                    let res = persist::BlockLog::load(path).expect("read chain log");
+                    for blk in &res.blocks {
+                        st.apply_block(blk, reward).expect("stored block invalid");
+                    }
+                    loaded_blocks = res.blocks;
+                    let log = persist::BlockLog::open(path).expect("open chain log");
+                    println!(
+                        "  chain store: {p} ({} blocks replayed, {} B torn tail repaired)",
+                        loaded_blocks.len(),
+                        res.truncated_bytes
+                    );
+                    Some(log)
+                }
+                None => None,
+            };
+            let chain_log = std::sync::Arc::new(std::sync::Mutex::new(log_opt));
+            let store: std::sync::Arc<std::sync::Mutex<store::BlockStore>> =
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    store::BlockStore::from_canonical(loaded_blocks),
+                ));
             for i in 1..=blocks {
                 let blk = chain::Block {
                     height: st.tip_height + 1,
@@ -509,7 +537,15 @@ key signs spends. Re-run with --write to store as files."
                 };
                 let mined = chain::mine_block(blk, difficulty, 200_000_000).expect("mining budget");
                 st.apply_block(&mined, reward).expect("valid block");
-                store.lock().expect("store").push_canonical(mined);
+                store.lock().expect("store").push_canonical(mined.clone());
+                if let Some(log) = chain_log
+                    .lock()
+                    .expect("log poisoned")
+                    .as_mut()
+                {
+                    log.append(&mined)
+                        .expect("append block to chain log");
+                }
                 println!(
                     "  block {i:>3}  tip={}…  supply={}",
                     &st.tip_hash[..16],
@@ -547,6 +583,7 @@ key signs spends. Re-run with --write to store as files."
                 pool: std::sync::Arc::new(std::sync::Mutex::new(mempool::Mempool::new())),
                 miner_key: Arc::new(payout_pk.clone()),
                 rate: std::sync::Arc::new(std::sync::Mutex::new(net::RateLimiter::new())),
+                chain_log,
             };
             if let Some(path) = &dump_utxos {
                 use std::io::Write;

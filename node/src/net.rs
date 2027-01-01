@@ -23,6 +23,7 @@
 
 use crate::chain::{coinbase, mine_block, Block, ChainState, NodeError};
 use crate::mempool::Mempool;
+use crate::persist::BlockLog;
 pub use crate::store::{BlockStore, MAX_FORK_BLOCKS};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -626,11 +627,29 @@ pub struct NodeState {
     pub miner_key: Arc<Vec<u8>>,
     /// Inbound connection limiter (per node).
     pub rate: Arc<Mutex<RateLimiter>>,
+    /// Optional crash-safe on-disk canonical block log (`serve --chain-file`).
+    pub chain_log: Arc<Mutex<Option<BlockLog>>>,
 }
 
 impl NodeState {
     pub fn best_height(&self) -> u64 {
         self.chain.lock().expect("chain poisoned").tip_height
+    }
+
+    /// Append one canonical block to the durable log, if enabled.
+    fn append_log_block(&self, b: &Block) -> Result<(), NetError> {
+        if let Some(log) = self.chain_log.lock().expect("log poisoned").as_mut() {
+            log.append(b)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically replace the durable log with the new canonical chain.
+    fn rewrite_log(&self, blocks: &[Block]) -> Result<(), NetError> {
+        if let Some(log) = self.chain_log.lock().expect("log poisoned").as_mut() {
+            log.rewrite(blocks)?;
+        }
+        Ok(())
     }
 
     /// Store a block that does not extend our tip (a fork sibling). Kept in a
@@ -685,6 +704,7 @@ impl NodeState {
                 .lock()
                 .expect("store poisoned")
                 .push_canonical(incoming.clone());
+            self.append_log_block(incoming)?;
             return Ok(());
         }
         // Taller but not chaining on our tip → possible reorg. The incoming
@@ -730,6 +750,7 @@ impl NodeState {
             }
             store.set_canonical(&new_hashes); // stashed forks survive the reorg
         }
+        self.rewrite_log(&ordered)?;
         // Only transactions from blocks we actually disconnected return to
         // the mempool; stashed sibling blocks are NOT canonical.
         if disconnected > 0 {
@@ -1276,6 +1297,9 @@ pub fn mine_one(state: &NodeState, difficulty: u32, max_nonce: u64) -> Result<Bl
         .lock()
         .expect("pool poisoned")
         .remove_mined_txs(&mined);
+    if let Some(log) = state.chain_log.lock().expect("log poisoned").as_mut() {
+        log.append(&mined)?;
+    }
     Ok(mined)
 }
 
@@ -1401,6 +1425,7 @@ mod tests {
             pool: Arc::new(Mutex::new(Mempool::new())),
             miner_key: Arc::new(vec![0xAB; 1312]),
             rate: Arc::new(Mutex::new(RateLimiter::new())),
+            chain_log: Arc::new(Mutex::new(None)),
         }
     }
 
