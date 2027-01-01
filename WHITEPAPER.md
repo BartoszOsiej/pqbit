@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (81/81 tests) and inspecting the code.
+> running `cargo test --release` (82/82 tests) and inspecting the code.
 
 ---
 
@@ -272,7 +272,10 @@ mining node and its P2P threads.
   `ChainState::validate_spend_against` (parent outputs form a verified overlay;
   the child's PQ signature is still checked against the exact pubkey committed
   by its parent), with unconfirmed ancestor depth capped at 8
-  (`MAX_CHAIN_DEPTH`). `spent`, `created`, and `children` indices evict
+  (`MAX_CHAIN_DEPTH`). A full pool evicts the oldest transaction that is not a
+  transitive ancestor of the incoming transaction (and cascades to its
+  descendants), so admission never leaves a dangling child whose parent was
+  evicted after validation. `spent`, `created`, and `children` indices evict
   descendants whenever a parent is dropped, evicted, or outspent by a mined tx,
   and keep the pool's indices consistent.
 - **Fee policy (v1):** `Mempool::block_package` greedily picks the admissible

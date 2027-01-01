@@ -4,8 +4,8 @@
 //!   1. read-only PQ validation of standalone and chained txs
 //!      (chain::validate_spend_against),
 //!   2. duplicate protection: exact-txid and conflicting-inputs,
-//!   3. bounded pool (MAX_POOL txs), oldest evicted (FIFO) with descendant
-//!      cascade, unconfirmed chains bounded by MAX_CHAIN_DEPTH,
+//!   3. bounded pool (MAX_POOL txs), oldest non-ancestor evicted (FIFO) with
+//!      descendant cascade, unconfirmed chains bounded by MAX_CHAIN_DEPTH,
 //!   4. wire relay: TX / GETMEMPOOL / MEMPOOL messages on the existing
 //!      framing, reusing gossip_round's connection pattern,
 //!   5. miner integration: `serve` packs mempool spends into new blocks on top
@@ -90,8 +90,9 @@ impl Mempool {
     }
 
     /// Validate + admit one transaction, including spends of unconfirmed
-    /// parents already in the pool. On a full pool, the oldest tx and its
-    /// descendants are evicted before admitting the new tx.
+    /// parents already in the pool. On a full pool, the oldest tx (and its
+    /// descendants) that is not an ancestor of the incoming tx is evicted
+    /// before admitting it, so the validated parent chain always survives.
     pub fn accept(&mut self, tx: &Transaction, chain: &ChainState) -> Result<(), MempoolError> {
         let txid = hex::encode(tx.sighash());
         if self.txs.contains_key(&txid) {
@@ -143,9 +144,23 @@ impl Mempool {
             .validate_spend_against(tx, &overlay)
             .map_err(MempoolError::Invalid)?;
 
+        // Evict FIFO, but never an ancestor of the incoming tx: dropping a
+        // parent after validation (its overlay is already built) would leave
+        // a dangling tx referencing a prevout that no longer exists in the
+        // pool or chain. Evicting an ancestor's descendant is impossible when
+        // the ancestor itself is excluded (drop cascades downward), so the
+        // whole ancestor closure stays intact.
+        let ancestors = self.ancestor_txids(&parents);
         while self.txs.len() >= MAX_POOL {
-            let oldest = self.order.first().cloned().expect("non-empty pool");
-            self.drop_tx(&oldest);
+            let victim = self
+                .order
+                .iter()
+                .find(|id| !ancestors.contains(*id))
+                .cloned();
+            let Some(victim) = victim else {
+                return Err(MempoolError::Full);
+            };
+            self.drop_tx(&victim);
         }
 
         for txin in &tx.inputs {
@@ -171,6 +186,28 @@ impl Mempool {
         self.fees.insert(txid.clone(), fee);
         self.depth.insert(txid, depth);
         Ok(())
+    }
+
+    /// Transitive unconfirmed ancestors of a tx set (parents, grandparents, …).
+    fn ancestor_txids(&self, direct: &HashSet<String>) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut stack: Vec<String> = direct.iter().cloned().collect();
+        while let Some(id) = stack.pop() {
+            if !out.insert(id.clone()) {
+                continue;
+            }
+            if let Some(t) = self.txs.get(&id) {
+                for txin in &t.inputs {
+                    let key = (hex::encode(txin.prev_txid), txin.vout);
+                    if let Some(parent_id) = self.created.get(&key) {
+                        if !out.contains(parent_id) {
+                            stack.push(parent_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Fee left by a pooled transaction (input_sum - output_sum).
@@ -943,6 +980,71 @@ mod tests {
         assert!(pool.spent.is_empty());
         assert!(pool.created.is_empty());
         assert!(pool.children.is_empty());
+    }
+
+    #[test]
+    fn full_pool_eviction_never_drops_an_ancestor_of_the_new_tx() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let (st, _) = one_block(&kp);
+        let key = st.utxos.keys().next().unwrap().clone();
+        let parent = spend_utxo(&kp, &key, 45, to.public_key.bytes.clone());
+        let child = spend_utxo(
+            &to,
+            &(hex::encode(parent.sighash()), 0),
+            30,
+            kp.public_key.bytes.clone(),
+        );
+        let grandchild = spend_utxo(
+            &kp,
+            &(hex::encode(child.sighash()), 0),
+            20,
+            to.public_key.bytes.clone(),
+        );
+        let mut pool = Mempool::new();
+        pool.accept(&parent, &st).unwrap();
+        pool.accept(&child, &st).unwrap();
+        assert_eq!(pool.order[0], hex::encode(parent.sighash()));
+        assert_eq!(pool.order[1], hex::encode(child.sighash()));
+
+        // Fill to MAX_POOL with inert entries behind the real ancestor chain.
+        // Their fake input is not in the UTXO set, so block_package never
+        // selects them.
+        let dummy = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: [9u8; 32],
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![],
+            locktime: 0,
+        };
+        while pool.txs.len() < MAX_POOL {
+            let id = format!("dummy{:04}", pool.txs.len());
+            pool.txs.insert(id.clone(), dummy.clone());
+            pool.fees.insert(id.clone(), 0);
+            pool.depth.insert(id.clone(), 0);
+            pool.order.push(id);
+        }
+        let victim = pool.order[2].clone();
+        assert!(victim.starts_with("dummy"));
+        pool.accept(&grandchild, &st)
+            .expect("full pool admits after evicting a non-ancestor");
+        assert_eq!(pool.len(), MAX_POOL);
+        let p = hex::encode(parent.sighash());
+        let c = hex::encode(child.sighash());
+        let g = hex::encode(grandchild.sighash());
+        assert!(pool.txs.contains_key(&p), "parent survives eviction");
+        assert!(pool.txs.contains_key(&c), "child survives eviction");
+        assert!(pool.txs.contains_key(&g), "grandchild admitted");
+        assert!(!pool.txs.contains_key(&victim), "oldest non-ancestor evicted");
+        // The packaged block sees parent, child, grandchild in order.
+        let body = pool.block_package(&st, &kp.public_key.bytes, REWARD);
+        assert_eq!(body.len(), 4);
+        assert_eq!(body[1].sighash(), parent.sighash());
+        assert_eq!(body[2].sighash(), child.sighash());
+        assert_eq!(body[3].sighash(), grandchild.sighash());
     }
 
     #[test]
