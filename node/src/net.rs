@@ -1406,28 +1406,50 @@ pub fn mine_one(state: &NodeState, max_nonce: u64) -> Result<Block, NetError> {
     // same order as an incoming P2P block or reorg (otherwise a concurrent
     // reorg rewrite could drop this block from the log while RAM keeps it).
     let _ingest = state.ingest.lock().expect("ingest poisoned");
-    let mut chain = state.chain.lock().expect("chain poisoned");
-    if chain.tip_height + 1 != mined.height || chain.tip_hash != mined.prev_hash {
-        return Err(NetError::Io(std::io::Error::other(
-            "stale block: tip moved while mining",
-        )));
+    let (store_len_before, old_hashes) = {
+        let mut chain = state.chain.lock().expect("chain poisoned");
+        if chain.tip_height + 1 != mined.height || chain.tip_hash != mined.prev_hash {
+            return Err(NetError::Io(std::io::Error::other(
+                "stale block: tip moved while mining",
+            )));
+        }
+        let (store_len_before, old_hashes) = {
+            let store = state.blocks.lock().expect("store poisoned");
+            (
+                store.len(),
+                store.canonical_hashes(&mined.prev_hash).unwrap_or_default(),
+            )
+        };
+        chain
+            .apply_block(&mined, state.reward)
+            .map_err(NetError::BadBlock)?;
+        state
+            .blocks
+            .lock()
+            .expect("store poisoned")
+            .push_canonical(mined.clone());
+        (store_len_before, old_hashes)
+    };
+    // Durable append BEFORE draining the pool. If the log write fails, roll
+    // back chain + store exactly like apply_incoming does: RAM must never
+    // claim a canonical block that is absent from chain.bin, and the pooled
+    // txs must stay available for the next mining attempt.
+    let append_res = match state.chain_log.lock().expect("log poisoned").as_mut() {
+        Some(log) => log.append(&mined),
+        None => Ok(()),
+    };
+    if let Err(e) = append_res {
+        let _ = state.chain.lock().expect("chain poisoned").roll_back_one();
+        let mut store = state.blocks.lock().expect("store poisoned");
+        store.truncate_to_len(store_len_before);
+        store.set_canonical(&old_hashes);
+        return Err(NetError::Io(e));
     }
-    chain
-        .apply_block(&mined, state.reward)
-        .map_err(NetError::BadBlock)?;
-    state
-        .blocks
-        .lock()
-        .expect("store poisoned")
-        .push_canonical(mined.clone());
     state
         .pool
         .lock()
         .expect("pool poisoned")
         .remove_mined_txs(&mined);
-    if let Some(log) = state.chain_log.lock().expect("log poisoned").as_mut() {
-        log.append(&mined)?;
-    }
     Ok(mined)
 }
 
@@ -2675,6 +2697,75 @@ mod tests {
         assert_eq!(n.chain.lock().unwrap().total_supply, 0);
         assert_eq!(n.blocks.lock().unwrap().len(), 0);
         assert_eq!(n.blocks.lock().unwrap().canonical_hashes(""), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mining_log_failure_rolls_back_chain_store_and_keeps_pool() {
+        use crate::persist::BlockLog;
+        use pqbit_core::{sign_pq, TxIn};
+        let dir = std::env::temp_dir().join(format!("pqbit-minefail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.bin");
+        std::fs::write(&path, b"").unwrap();
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let blk1 = crate::chain::mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: now,
+                transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .expect("mine block 1");
+        let mut n = node_with(ChainState::new(D), vec![], "10.0.0.28:18444");
+        n.apply_incoming(&blk1).expect("apply block 1");
+        let tip_before = n.chain.lock().unwrap().tip_hash.clone();
+        let supply_before = n.chain.lock().unwrap().total_supply;
+        let txid = hex::encode(blk1.transactions[0].sighash());
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: hex::decode(&txid).unwrap().try_into().unwrap(),
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: REWARD - 5,
+                pubkey: kp.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &kp.secret_key.bytes, &spend.sighash()).unwrap();
+        n.pool
+            .lock()
+            .unwrap()
+            .accept(&spend, &n.chain.lock().unwrap())
+            .unwrap();
+        // Read-only handle: append() fails with EBADF, simulating ENOSPC.
+        let ro = std::fs::File::open(&path).unwrap();
+        n.chain_log = Arc::new(Mutex::new(Some(BlockLog::from_file(ro, path.clone()))));
+
+        assert!(matches!(mine_one(&n, 2_000_000), Err(NetError::Io(_))));
+        assert_eq!(n.best_height(), 1, "failed mine must not advance tip");
+        assert_eq!(n.chain.lock().unwrap().tip_hash, tip_before);
+        assert_eq!(n.chain.lock().unwrap().total_supply, supply_before);
+        assert_eq!(n.chain.lock().unwrap().undo.len(), 1);
+        assert_eq!(n.blocks.lock().unwrap().len(), 1);
+        assert_eq!(n.blocks.lock().unwrap().stashed_count(), 0);
+        assert_eq!(
+            n.blocks.lock().unwrap().canonical_hashes(&tip_before),
+            Some(vec![tip_before.clone()])
+        );
+        assert_eq!(n.pool.lock().unwrap().len(), 1, "pool tx retained");
         let _ = std::fs::remove_file(&path);
     }
 
