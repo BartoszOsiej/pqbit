@@ -6,9 +6,10 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 
 > **Status:** this describes a working **testnet node in Rust**, not a launched
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
-> parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
-> policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (84/84 tests) and inspecting the code.
+> parameters remain open in [GENESIS.md](GENESIS.md); several policy constants
+> are explicitly undecided. The PoW function is settled on SHA-256d (§4).
+> Everything below is verifiable by running `cargo test --release` (85/85 tests)
+> and inspecting the code.
 
 ---
 
@@ -43,9 +44,8 @@ pqbit uses only NIST-standardized algorithms via `bitcoinpqc` 0.4:
 |---|---|---|
 | ML-DSA-44 (FIPS 204) | Primary spend authorization | 1,312 B pk / 2,420 B sig |
 | SLH-DSA-SHA2-128s (FIPS 205) | Conservative hash-based output type | 32 B pk / 7,856 B sig |
-| SHA-256 | Sighash, block hash, record checksum | 32 B |
-| SHA-256 (single) | PoW target (testnet leading-zero-bit gauge on header preimage) | 32 B |
-| SHA-256d | Block hash (`block.hash()`), txid | 32 B |
+| SHA-256 | Sighash, record checksum | 32 B |
+| SHA-256d | PoW target, block hash (`block.hash()`), txid, `tx_commitment()` | 32 B |
 
 No custom primitives, no unreviewed curves, no "quantum-resistant" hash
 renaming.
@@ -122,8 +122,11 @@ unapplied canonical blocks.
 
 1. **Chaining:** `block.height == tip_height + 1` and `block.prev_hash == tip_hash`.
 2. **PoW:** `block.meets_target(difficulty)` — at least `difficulty` leading
-   zero bits of the first SHA-256 of the header preimage. This is a testnet
-   gauge; the production PoW algorithm is **undecided** (§9).
+   zero bits of the SHA-256d block hash (the same digest `block.hash()`
+   encodes). SHA-256d is the chosen PoW function: no ASIC-resistance claim is
+   made, security rests on the post-quantum signatures, and SHA-256d has no
+   exotic primitives. The earlier single-SHA-256 testnet gauge did not match
+   the documented PoW hash and was removed.
 2b. **Timestamp (deterministic once the window fills):** with 11 or more
    canonical blocks, `median(last 11) <= timestamp <= median(last 11) + 7200`
    (`MAX_FUTURE_SKEW_SECS`). Both bounds use only canonical block timestamps
@@ -401,19 +404,16 @@ None of these are finalized.
 
 ## 9. Open problems
 
-1. **PoW algorithm.** Undecided. Candidates: RandomX-class (CPU-friendly,
-   botnet exposure) vs memory-hard (ASIC resistance claims age badly). The testnet
-   uses leading-zero-bit SHA-256d solely as a development gauge.
-2. **Block interval** (5 vs 10 minutes) and **final weight budget** — need
+1. **Block interval** (5 vs 10 minutes) and **final weight budget** — need
    testnet latency and orphan-rate data with real ML-DSA/SLH-DSA verification.
-3. **SLH-DSA verification cost** (7,856 B signatures, hash-based verification)
+2. **SLH-DSA verification cost** (7,856 B signatures, hash-based verification)
    on constrained hardware and its effect on fee markets.
-4. **Mempool policy:** RBF, CPFP package eviction, feerate-based eviction, and
+3. **Mempool policy:** RBF, CPFP package eviction, feerate-based eviction, and
    a minimum relay feerate (chained transaction admission with bounded depth is
    implemented).
-5. **State commitments:** UTXO commitments / accumulator design to let light
+4. **State commitments:** UTXO commitments / accumulator design to let light
    clients verify state without downloading full history.
-6. **Formal review:** the core is MIT-licensed and test-covered but has **not**
+5. **Formal review:** the core is MIT-licensed and test-covered but has **not**
    been independently audited. Do not run it with real value.
 
 ## 10. Reproducing the measurements

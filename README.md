@@ -20,7 +20,7 @@ Part of [Hartwell Labs](https://bartoszosiej.github.io/) · Founder: Bartosz Osi
 [![Rust](https://img.shields.io/badge/Rust-1.97+-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![CI](https://github.com/BartoszOsiej/pqbit/actions/workflows/ci.yml/badge.svg)](https://github.com/BartoszOsiej/pqbit/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-84%20passing-brightgreen?style=flat-square)](#verification)
+[![Tests](https://img.shields.io/badge/tests-85%20passing-brightgreen?style=flat-square)](#verification)
 
 ## Why
 
@@ -47,7 +47,7 @@ Not "a faster Bitcoin". Not "a better store of value". One thesis, executed clea
 
 - `pqbit-core` — quantum-resistant transaction model: TxIn/TxOut/Transaction, canonical sighash preimage, PQ signature verification via [bitcoinpqc](https://crates.io/crates/bitcoinpqc) (ML-DSA-44, SLH-DSA-SHA2-128s)
 - `pqbit-node` — testnet chain engine: blocks, SHA-256d PoW (leading-zero-bits difficulty), coinbase with height commitment, **UTXO set with ML-DSA spend authorization**, CLI miner
-- **Test suite 84/84 green** (core 7 + node 77): genesis mining, PoW rejection, empty-block rejection, valid PQ spend (ML-DSA-44 + SLH-DSA-SHA2-128s), cross-algorithm forgery rejection, tampered-signature rejection, double-spend impossibility (including duplicate inputs in one tx and extra coinbase outputs), fee accounting + fee-rate block assembly, wire codecs, gossip convergence, mempool relay, fork-choice reorg v2 (undo log + hash-indexed fork store), crash-safe block log / torn-write repair, rate limiting, live flood rejection
+- **Test suite 85/85 green** (core 7 + node 78): genesis mining, PoW rejection, empty-block rejection, valid PQ spend (ML-DSA-44 + SLH-DSA-SHA2-128s), cross-algorithm forgery rejection, tampered-signature rejection, double-spend impossibility (including duplicate inputs in one tx and extra coinbase outputs), fee accounting + fee-rate block assembly, wire codecs, gossip convergence, mempool relay, fork-choice reorg v2 (undo log + hash-indexed fork store), crash-safe block log / torn-write repair, rate limiting, live flood rejection
 - [GENESIS.md](GENESIS.md) — draft v0.1 of genesis parameters, open for public review
 - [WHITEPAPER.md](WHITEPAPER.md) — technical whitepaper (DRAFT v0.1): primitives, wire format, consensus, reorg/persistence engineering, fifteen real bugs, open problems
 
@@ -72,7 +72,7 @@ $ pqbit-node mine --blocks 3 --difficulty 14 --reward 50
 ```bash
 git clone https://github.com/BartoszOsiej/pqbit
 cd pqbit
-cargo test --release          # 84 tests: core, dual-PQ chain, fees, chained mempool, reorg/undo, store, persistence, p2p, rate limit, status, wallet cycle
+cargo test --release          # 85 tests: core, dual-PQ chain, fees, chained mempool, reorg/undo, store, persistence, p2p, rate limit, status, wallet cycle
 
 # generate a wallet (payout address + signing key):
 cargo run -p pqbit --bin pqbit-node -- wallet --write
@@ -117,7 +117,7 @@ privilege beyond a ≤100-coin stash that can never be spent (see
 
 ## Verification
 
-All 84 tests pass in CI on every push (unit, dual-PQ chain, fee policy, chained mempool,
+All 85 tests pass in CI on every push (unit, dual-PQ chain, fee policy, chained mempool,
 wire-codec, gossip convergence, mempool relay, fork-choice reorg v2 / undo log,
 crash-safe block log). Run locally:
 

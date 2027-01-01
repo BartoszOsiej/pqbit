@@ -43,16 +43,24 @@ impl Block {
         buf
     }
 
-    /// Block hash: SHA-256d of the header (hex).
-    pub fn hash(&self) -> String {
+    /// PoW digest: SHA-256d of the header (the same bytes `hash()` encodes).
+    fn pow_digest(&self) -> [u8; 32] {
         let h1 = Sha256::digest(self.header_preimage());
         let h2 = Sha256::digest(h1);
-        hex::encode(h2)
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&h2);
+        out
     }
 
-    /// Does this block satisfy `difficulty` leading zero bits?
+    /// Block hash: SHA-256d of the header (hex).
+    pub fn hash(&self) -> String {
+        hex::encode(self.pow_digest())
+    }
+
+    /// Does this block satisfy `difficulty` leading zero bits of its
+    /// SHA-256d block hash?
     pub fn meets_target(&self, difficulty: u32) -> bool {
-        leading_zero_bits(&Sha256::digest(self.header_preimage())) >= difficulty as usize
+        leading_zero_bits(&self.pow_digest()) >= difficulty as usize
     }
 }
 
@@ -668,6 +676,37 @@ mod tests {
         assert_eq!(st.tip_height, 1);
         assert_eq!(st.total_supply, 50);
         assert_eq!(st.utxos.len(), 1);
+    }
+
+    #[test]
+    fn pow_is_double_sha256_of_header() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut blk = Block {
+            height: 1,
+            prev_hash: String::new(),
+            timestamp: 1_700_000_000,
+            transactions: vec![coinbase(kp.public_key.bytes.clone(), 50, 1)],
+            nonce: 0,
+        };
+        // A nonce that passes a single SHA-256 but fails the double hash must
+        // be rejected: PoW is measured on SHA-256d, the same digest as the
+        // block hash.
+        let mut single_only = false;
+        for nonce in 0..100_000u64 {
+            blk.nonce = nonce;
+            let digest = hex::decode(blk.hash()).unwrap();
+            assert_eq!(
+                blk.meets_target(D),
+                leading_zero_bits(&digest) >= D as usize,
+                "meets_target must match the block hash"
+            );
+            let single = Sha256::digest(blk.header_preimage());
+            if leading_zero_bits(&single) >= D as usize && !blk.meets_target(D) {
+                single_only = true;
+                break;
+            }
+        }
+        assert!(single_only, "expected a single-SHA-256-only nonce to exist");
     }
 
     #[test]
