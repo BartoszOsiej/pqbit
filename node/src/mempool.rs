@@ -26,7 +26,8 @@
 //! conflicting tx and its descendants only when its fee strictly exceeds the
 //! summed fee of that evicted package. Node policy can set a minimum relay
 //! feerate (`set_min_feerate`, CLI `serve --min-feerate`, default 0 on
-//! testnet). Deliberately NOT here yet: child-pays-for-parent packages.
+//! testnet). Block assembly is CPFP-aware: candidates are scored by ancestor
+//! package feerate and the winning package is included parents-first.
 
 #![allow(dead_code)]
 
@@ -476,11 +477,14 @@ impl Mempool {
     /// pool, maximizing fee density subject to `MAX_BLOCK_WEIGHT` and UTXO
     /// dependencies.
     ///
-    /// Each tx was PQ-verified at admission; selecting it only requires cheap
-    /// hash-set dependency checks (`spent` and `picked_outputs`), so assembly
-    /// is O(n^2) hash lookups with zero repeated signature verification.
-    /// The coinbase pays `reward + sum(fees)` — consensus verifies this exact
-    /// bound in `chain::apply_block`.
+    /// Selection is CPFP-aware: each candidate is scored by its **ancestor
+    /// package feerate** (the tx plus every unconfirmed ancestor still in the
+    /// pool). The winning package is then included parents-first, so a low-fee
+    /// parent can be mined when a high-fee child subsidizes it. Each tx was
+    /// PQ-verified at admission; selecting it only requires cheap hash-set
+    /// dependency checks (`spent` and `picked_outputs`), so assembly repeats no
+    /// signature verification. The coinbase pays `reward + sum(fees)` —
+    /// consensus verifies this exact bound in `chain::apply_block`.
     pub fn block_package(
         &self,
         chain: &ChainState,
@@ -488,7 +492,7 @@ impl Mempool {
         reward: u64,
     ) -> Vec<Transaction> {
         let height = chain.tip_height + 1;
-        let mut remaining: Vec<&Transaction> = self.txs.values().collect();
+        let mut remaining: Vec<(&String, &Transaction)> = self.txs.iter().collect();
         let mut picked: Vec<Transaction> = Vec::new();
         let mut picked_outputs: HashSet<UtxoKey> = HashSet::new();
         let mut spent: HashSet<UtxoKey> = HashSet::new();
@@ -499,43 +503,61 @@ impl Mempool {
         let budget = MAX_BLOCK_WEIGHT.saturating_sub(cb_size);
 
         loop {
-            let mut best: Option<(u128, usize, u64, &Transaction)> = None;
-            for (i, tx) in remaining.iter().enumerate() {
-                let txid = hex::encode(tx.sighash());
-                let fee = self.fees.get(&txid).copied().unwrap_or(0);
-                let admissible = tx.inputs.iter().all(|txin| {
-                    let key = (hex::encode(txin.prev_txid), txin.vout);
-                    !spent.contains(&key)
-                        && (chain.utxos.contains_key(&key) || picked_outputs.contains(&key))
+            let remaining_ids: HashSet<String> =
+                remaining.iter().map(|(id, _)| (*id).clone()).collect();
+            let mut best: Option<(u128, usize, Vec<String>, u64, usize)> = None;
+            for (i, (stored_id, _)) in remaining.iter().enumerate() {
+                let (ids, pkg_fee, pkg_weight) = self.ancestor_package(stored_id, &remaining_ids);
+                let pkg_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                let admissible = ids.iter().all(|id| {
+                    let t = self.txs.get(id).expect("package tx in pool");
+                    t.inputs.iter().all(|txin| {
+                        let key = (hex::encode(txin.prev_txid), txin.vout);
+                        if spent.contains(&key) {
+                            return false;
+                        }
+                        if chain.utxos.contains_key(&key) || picked_outputs.contains(&key) {
+                            return true;
+                        }
+                        self.created
+                            .get(&key)
+                            .is_some_and(|pid| pkg_set.contains(pid.as_str()))
+                    })
                 });
                 if !admissible {
-                    continue; // parent not yet picked, or prevout already spent
+                    continue; // a dependency is already spent or unavailable
                 }
-                let score = (fee as u128) * 1_000_000 / (tx_weight(tx) as u128).max(1);
-                let better = match best {
-                    Some((bs, bi, _, _)) => score > bs || (score == bs && i < bi),
+                let score = Self::feerate(pkg_fee, pkg_weight);
+                let better = match &best {
+                    Some((bs, bi, _, _, _)) => score > *bs || (score == *bs && i < *bi),
                     None => true,
                 };
                 if better {
-                    best = Some((score, i, fee, tx));
+                    best = Some((score, i, ids, pkg_fee, pkg_weight));
                 }
             }
-            let Some((_, idx, fee, _)) = best else { break };
-            let tx = remaining.remove(idx);
-            let next_weight = weight + tx_weight(tx);
-            if next_weight > budget {
+            let Some((_, _, ids, pkg_fee, pkg_weight)) = best else {
+                break;
+            };
+            if weight + pkg_weight > budget {
                 break;
             }
-            spent.extend(
-                tx.inputs
+            for id in ids {
+                let pos = remaining
                     .iter()
-                    .map(|txin| (hex::encode(txin.prev_txid), txin.vout)),
-            );
-            let txid = hex::encode(tx.sighash());
-            picked_outputs.extend((0..tx.outputs.len() as u32).map(|i| (txid.clone(), i)));
-            weight = next_weight;
-            fees = fees.saturating_add(fee);
-            picked.push(tx.clone());
+                    .position(|(stored_id, _)| **stored_id == id)
+                    .expect("package tx in remaining");
+                let (_, tx) = remaining.remove(pos);
+                spent.extend(
+                    tx.inputs
+                        .iter()
+                        .map(|txin| (hex::encode(txin.prev_txid), txin.vout)),
+                );
+                picked_outputs.extend((0..tx.outputs.len() as u32).map(|i| (id.clone(), i)));
+                picked.push(tx.clone());
+            }
+            weight += pkg_weight;
+            fees = fees.saturating_add(pkg_fee);
         }
 
         let mut body = Vec::with_capacity(picked.len() + 1);
@@ -546,6 +568,70 @@ impl Mempool {
         ));
         body.extend(picked);
         body
+    }
+
+    /// Unconfirmed ancestor package of `root` restricted to txs still in
+    /// `remaining_ids`, returned parents-first (root last) with summed fee and
+    /// weight. Ancestors already picked are absent, so their outputs resolve
+    /// through `picked_outputs`.
+    fn ancestor_package(
+        &self,
+        root: &str,
+        remaining_ids: &HashSet<String>,
+    ) -> (Vec<String>, u64, usize) {
+        let mut closure: HashSet<String> = HashSet::new();
+        let mut stack = vec![root.to_string()];
+        while let Some(id) = stack.pop() {
+            if !closure.insert(id.clone()) {
+                continue;
+            }
+            if let Some(t) = self.txs.get(&id) {
+                for txin in &t.inputs {
+                    let key = (hex::encode(txin.prev_txid), txin.vout);
+                    if let Some(pid) = self.created.get(&key) {
+                        if remaining_ids.contains(pid) && !closure.contains(pid) {
+                            stack.push(pid.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Deterministic parents-first topological order (Kahn).
+        let mut pending: Vec<String> = closure.iter().cloned().collect();
+        pending.sort();
+        let mut ordered: Vec<String> = Vec::with_capacity(pending.len());
+        let mut done: HashSet<String> = HashSet::new();
+        while !pending.is_empty() {
+            let pos = pending.iter().position(|id| {
+                self.txs.get(id).is_some_and(|t| {
+                    t.inputs.iter().all(|txin| {
+                        let key = (hex::encode(txin.prev_txid), txin.vout);
+                        match self.created.get(&key) {
+                            Some(pid) if closure.contains(pid) => done.contains(pid),
+                            _ => true,
+                        }
+                    })
+                })
+            });
+            let Some(pos) = pos else {
+                break; // cycles are impossible: admission bounds depth
+            };
+            let id = pending.remove(pos);
+            done.insert(id.clone());
+            ordered.push(id);
+        }
+        for id in pending {
+            ordered.push(id);
+        }
+        let fee = ordered
+            .iter()
+            .map(|id| self.fees.get(id).copied().unwrap_or(0))
+            .fold(0u64, u64::saturating_add);
+        let weight = ordered
+            .iter()
+            .map(|id| tx_weight(self.txs.get(id).expect("pooled tx")))
+            .sum();
+        (ordered, fee, weight)
     }
 
     /// Wire codec: u32 count + count × tx payloads.
@@ -1306,6 +1392,65 @@ mod tests {
         );
         assert!(!pool.txs.contains_key(&cheap), "lowest feerate evicted");
         assert!(pool.txs.contains_key(&hex::encode(incoming.sighash())));
+    }
+
+    #[test]
+    fn block_package_cpfp_picks_ancestor_package_by_combined_feerate() {
+        use crate::chain::block_weight;
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        for h in 1..=2 {
+            let blk = crate::chain::Block {
+                height: h,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: 1_700_000_000 + h,
+                transactions: vec![crate::chain::coinbase(
+                    kp.public_key.bytes.clone(),
+                    REWARD,
+                    h,
+                )],
+                nonce: 0,
+            };
+            let mined = crate::chain::mine_block(blk, D, 2_000_000).unwrap();
+            st.apply_block(&mined, REWARD).unwrap();
+        }
+        let mut keys: Vec<(String, u32)> = st.utxos.keys().cloned().collect();
+        keys.sort();
+        // Parent fee 1, child fee 40: package feerate (41 / 7600) beats the
+        // competing standalone tx (10 / 3800) even though the parent alone
+        // loses to it.
+        let parent = spend_utxo(&kp, &keys[0], 49, to.public_key.bytes.clone());
+        let child = spend_utxo(
+            &to,
+            &(hex::encode(parent.sighash()), 0),
+            9,
+            kp.public_key.bytes.clone(),
+        );
+        let competitor = spend_utxo(&kp, &keys[1], 40, to.public_key.bytes.clone());
+        let mut pool = Mempool::new();
+        pool.accept(&parent, &st).unwrap();
+        pool.accept(&child, &st).unwrap();
+        pool.accept(&competitor, &st).unwrap();
+
+        let body = pool.block_package(&st, &kp.public_key.bytes, REWARD);
+        assert_eq!(body.len(), 4);
+        assert_eq!(body[1].sighash(), parent.sighash(), "package parent first");
+        assert_eq!(body[2].sighash(), child.sighash());
+        assert_eq!(body[3].sighash(), competitor.sighash());
+        assert_eq!(body[0].outputs[0].value, REWARD + 1 + 40 + 10);
+
+        let blk = crate::chain::Block {
+            height: st.tip_height + 1,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_001_000,
+            transactions: body,
+            nonce: 0,
+        };
+        assert!(block_weight(&blk) <= crate::chain::MAX_BLOCK_WEIGHT);
+        let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
+        st.apply_block(&mined, REWARD)
+            .expect("CPFP-assembled block is consensus-valid");
     }
 
     #[test]

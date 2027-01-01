@@ -10,7 +10,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > are explicitly undecided. The PoW function is settled on SHA-256d, the target
 > block interval on 5 minutes, the weight budget constants are final, and
 > SLH-DSA verification cost is measured (§4). Everything below is verifiable by
-> running `cargo test --release` (91/91 tests) and inspecting the code.
+> running `cargo test --release` (92/92 tests) and inspecting the code.
 
 ---
 
@@ -317,7 +317,10 @@ mining node and its P2P threads.
   evicted package; the incoming tx may not spend an output of a tx it evicts.
   **Minimum relay feerate:** node policy via `serve --min-feerate` (pq-sats per
   1e6 WU, default 0 on testnet); under-priced txs are rejected with
-  `MempoolError::InsufficientFee`. CPFP packages remain future policy.
+  `MempoolError::InsufficientFee`. **CPFP:** block assembly scores each
+  candidate by its ancestor-package feerate (tx plus unconfirmed ancestor
+  closure still in the pool) and includes the winning package parents-first,
+  so a low-fee parent can be mined when a high-fee child pays for it.
 - **Fee policy (v1):** `Mempool::block_package` greedily picks the admissible
   transaction with the highest integer fee density
   (`fee * 1,000,000 / tx_weight`), rechecking UTXO dependencies after every pick
@@ -434,12 +437,9 @@ None of these are finalized.
 
 ## 9. Open problems
 
-1. **Mempool policy:** CPFP packages (chained admission with bounded depth,
-   feerate-based package eviction, RBF with a strict package-fee bump, and an
-   optional minimum relay feerate are implemented).
-2. **State commitments:** UTXO commitments / accumulator design to let light
+1. **State commitments:** UTXO commitments / accumulator design to let light
    clients verify state without downloading full history.
-3. **Formal review:** the core is MIT-licensed and test-covered but has **not**
+2. **Formal review:** the core is MIT-licensed and test-covered but has **not**
    been independently audited. Do not run it with real value.
 
 ## 10. Reproducing the measurements
