@@ -33,7 +33,12 @@ impl Block {
         buf.extend_from_slice(&self.timestamp.to_le_bytes());
         buf.extend_from_slice(&self.nonce.to_le_bytes());
         for tx in &self.transactions {
-            buf.extend_from_slice(&tx.sighash());
+            // Commit the full transaction including signature bytes; using
+            // `sighash()` alone left 2,420 B (ML-DSA) / 7,856 B (SLH-DSA)
+            // signatures uncommitted in the block hash and PoW preimage, so
+            // distinct blocks collided on the same hash and a relay could swap
+            // witness bytes without breaking PoW.
+            buf.extend_from_slice(&tx.tx_commitment());
         }
         buf
     }
@@ -280,8 +285,13 @@ impl ChainState {
         if block_weight(block) > MAX_BLOCK_WEIGHT {
             return Err(NodeError::TooHeavy);
         }
-        // 2c. timestamp bounds: no far-future stamps, and not below the median
-        // of the last MTP_WINDOW canonical timestamps (reorg-safe via undo).
+        // 2c. timestamp rules. Deterministic consensus (once MTP_WINDOW blocks
+        // exist): MTP <= timestamp <= MTP + MAX_FUTURE_SKEW_SECS, where MTP is
+        // the median of the last 11 canonical timestamps. Storing timestamps in
+        // the undo log makes both bounds reorg-safe; no node-local clock enters
+        // consensus. The wall-clock check below is an additional local policy
+        // guarding the first MTP_WINDOW bootstrap blocks against a far-future
+        // stamp poisoning the median.
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -298,7 +308,9 @@ impl ChainState {
                 .map(|u| u.timestamp)
                 .collect();
             ts.sort_unstable();
-            if block.timestamp < ts[ts.len() / 2] {
+            let mtp = ts[ts.len() / 2];
+            if block.timestamp < mtp || block.timestamp > mtp.saturating_add(MAX_FUTURE_SKEW_SECS)
+            {
                 return Err(NodeError::BadTimestamp);
             }
         }
@@ -1190,7 +1202,9 @@ mod tests {
             let blk = Block {
                 height: h,
                 prev_hash: st_b.tip_hash.clone(),
-                timestamp: 1_700_100_000 + h,
+                // +1 s continuation of the shared prefix's timestamp cadence
+                // (deterministic MTP future bound forbids multi-hour jumps).
+                timestamp: 1_700_000_000 + h + 1,
                 transactions: vec![coinbase(pk.clone(), 50, h)],
                 nonce: 0,
             };
@@ -1651,6 +1665,135 @@ mod tests {
         assert_eq!(st.tip_height, MTP_WINDOW as u64 + 1);
         // Rollback removes the timestamp too (reorg-safe MTP window).
         assert_eq!(st.roll_back_one().unwrap().timestamp, good.timestamp);
+    }
+
+    #[test]
+    fn timestamp_mtp_future_bound_is_wall_clock_independent() {
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut st = ChainState::new(D);
+        for h in 1..=(MTP_WINDOW as u64) {
+            let blk = mine_block(
+                Block {
+                    height: h,
+                    prev_hash: st.tip_hash.clone(),
+                    timestamp: now - 3600 + h * 60,
+                    transactions: vec![coinbase(a.public_key.bytes.clone(), 50, h)],
+                    nonce: 0,
+                },
+                D,
+                1_000_000,
+            )
+            .unwrap();
+            st.apply_block(&blk, 50).unwrap();
+        }
+        // Median of last 11 = now - 3600 + 6*60 = now - 3240.
+        let mtp = now - 3600 + (MTP_WINDOW as u64 / 2 + 1) * 60;
+        let prev = st.tip_hash.clone();
+        let height = st.tip_height + 1;
+        // MTP + 7200 + 10 is still <= wall_now + 7200, so the local-policy
+        // check alone would accept it; deterministic consensus must reject it.
+        let far = mine_block(
+            Block {
+                height,
+                prev_hash: prev.clone(),
+                timestamp: mtp + MAX_FUTURE_SKEW_SECS + 10,
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, height)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(st.apply_block(&far, 50), Err(NodeError::BadTimestamp));
+        let edge = mine_block(
+            Block {
+                height,
+                prev_hash: prev,
+                timestamp: mtp + MAX_FUTURE_SKEW_SECS,
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, height)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&edge, 50).unwrap();
+    }
+
+    #[test]
+    fn block_hash_and_pow_commit_signature_bytes() {
+        use pqbit_core::sign_pq;
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        let cb1 = mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&cb1, 50).unwrap();
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: cb1.transactions[0].sighash(),
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 45,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &a.secret_key.bytes, &spend.sighash()).unwrap();
+        let blk = mine_block(
+            Block {
+                height: 2,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: 1_700_000_001,
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 55, 2), spend.clone()],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        let mut swapped = blk.clone();
+        swapped.transactions[1].inputs[0].signature[0] ^= 1;
+        assert_eq!(
+            blk.transactions[1].sighash(),
+            swapped.transactions[1].sighash(),
+            "sighash / outpoint txid is unchanged"
+        );
+        assert_ne!(
+            blk.hash(),
+            swapped.hash(),
+            "signature substitution must change the block hash and PoW preimage"
+        );
+        // Swapping witness bytes invalidates PoW outright; even if an attacker
+        // re-mines that forged block, consensus still rejects the signature.
+        assert_eq!(
+            st.clone().apply_block(&swapped, 50),
+            Err(NodeError::BadPoW)
+        );
+        let forged = mine_block(swapped, D, 1_000_000).unwrap();
+        assert_eq!(
+            st.clone().apply_block(&forged, 50),
+            Err(NodeError::BadSignature)
+        );
+        st.apply_block(&blk, 50).unwrap();
     }
 
     #[test]

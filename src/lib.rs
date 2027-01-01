@@ -123,9 +123,34 @@ impl Transaction {
     }
 
     /// Sighash (double SHA-256 of the preimage).
+    ///
+    /// Deliberately excludes signatures: this is both the signing message and
+    /// the non-malleable outpoint txid used by UTXO keys.
     pub fn sighash(&self) -> [u8; 32] {
         use bitcoin::hashes::{sha256d::Hash, Hash as _};
         let h = Hash::hash(&self.sighash_preimage());
+        *h.as_byte_array()
+    }
+
+    /// Canonical full-transaction serialization, including every witness
+    /// signature (length-prefixed) after the pre-signature fields.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = self.sighash_preimage();
+        for txin in &self.inputs {
+            buf.extend_from_slice(&(txin.signature.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&txin.signature);
+        }
+        buf
+    }
+
+    /// SHA-256d commitment to the *entire* transaction including signatures.
+    ///
+    /// Block headers/PoW commit this value, so signature bytes cannot be
+    /// swapped in a block without changing the block hash and invalidating its
+    /// proof of work. Outpoint txids stay on `sighash()` (malleability-resistant).
+    pub fn tx_commitment(&self) -> [u8; 32] {
+        use bitcoin::hashes::{sha256d::Hash, Hash as _};
+        let h = Hash::hash(&self.encode());
         *h.as_byte_array()
     }
 }
@@ -259,5 +284,25 @@ mod tests {
             pubkey: vec![1u8; 1312],
         });
         assert_eq!(tx.sighash(), tx.sighash(), "sighash must be deterministic");
+    }
+
+    #[test]
+    fn tx_commitment_binds_signatures_without_changing_sighash() {
+        let mut tx = Transaction::default();
+        tx.inputs.push(TxIn {
+            prev_txid: [7u8; 32],
+            vout: 0,
+            signature: vec![0xAA; ML_DSA_44_SIG_BYTES],
+        });
+        tx.outputs.push(TxOut {
+            value: 100_000_000,
+            pubkey: vec![1u8; ML_DSA_44_PK_BYTES],
+        });
+        let sighash = tx.sighash();
+        let commitment = tx.tx_commitment();
+        assert_eq!(tx.encode().len(), tx.sighash_preimage().len() + 4 + ML_DSA_44_SIG_BYTES);
+        tx.inputs[0].signature[0] ^= 1;
+        assert_eq!(tx.sighash(), sighash, "outpoint txid stays malleability-resistant");
+        assert_ne!(tx.tx_commitment(), commitment, "witness bytes are committed");
     }
 }

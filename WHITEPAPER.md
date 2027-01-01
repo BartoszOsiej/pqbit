@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (73/73 tests) and inspecting the code.
+> running `cargo test --release` (76/76 tests) and inspecting the code.
 
 ---
 
@@ -32,7 +32,7 @@ ML-DSA-44 signature is 2,420 B versus 64 B for Schnorr — and the whole node is
 an exercise in paying that cost honestly rather than hiding it behind marketing.
 
 This document describes the engineering actually implemented in the testnet
-node, including seven real bugs found and fixed during development, the
+node, including nine real bugs found and fixed during development, the
 cryptographic and wire format decisions, and the limits of the current design.
 
 ## 2. Cryptographic primitives
@@ -77,17 +77,20 @@ version (u32 LE)
 || locktime (u32 LE)
 ```
 
-`txid` is double SHA-256 of that preimage. Signature fields are intentionally
-not committed (so inputs can be signed independently), which required fixing an
-early coinbase collision — see §7.1.
+`txid` is double SHA-256 of that preimage (`sighash()`). Signature fields are
+intentionally not committed in `txid` (so outpoints stay malleability-resistant
+and inputs can be signed independently), which required fixing an early
+coinbase collision — see §7.1. `Transaction::encode()` additionally appends
+length-prefixed signatures, and `tx_commitment()` = SHA-256d of the full
+encoding; block headers commit *that*, not the un-witnessed `txid` (see §7.8).
 
 ## 3. Block and wire format
 
 A `Block` has `height: u64`, `prev_hash: String` (hex, `""` for genesis),
 `timestamp: u64`, `transactions: Vec<Transaction>` (coinbase first), and
 `nonce: u64`. `header_preimage` commits height, prev_hash, timestamp, nonce,
-and the `tx.sighash()` of every transaction; `block.hash()` is SHA-256d of that
-preimage.
+and the `tx_commitment()` (full transaction including signatures) of every
+transaction; `block.hash()` is SHA-256d of that preimage.
 
 Network framing is length-prefixed with magic `0x50514254` (`PQBT`), a wire
 version (`3`), a 1-byte message kind, a `u32` payload length capped at
@@ -117,9 +120,13 @@ long chains across multiple `GETBLOCKS`/`BLOCKS` rounds.
 2. **PoW:** `block.meets_target(difficulty)` — at least `difficulty` leading
    zero bits of the first SHA-256 of the header preimage. This is a testnet
    gauge; the production PoW algorithm is **undecided** (§9).
-2b. **Timestamp:** `timestamp <= now + 7200` (`MAX_FUTURE_SKEW_SECS`) and
-   `timestamp >= median(last 11 canonical timestamps)` (MTP). The window is
-   stored in each `UndoEntry`, so it rolls back cleanly on reorg.
+2b. **Timestamp (deterministic once the window fills):** with 11 or more
+   canonical blocks, `median(last 11) <= timestamp <= median(last 11) + 7200`
+   (`MAX_FUTURE_SKEW_SECS`). Both bounds use only canonical block timestamps
+   stored in `UndoEntry`, so they are wall-clock-independent and reorg-safe.
+   Before the window fills, a node-local `timestamp <= wall_now + 7200` policy
+   check guards the bootstrap against far-future timestamps poisoning the
+   median; that guard is local policy, not a consensus rule. See §7.9.
 3. **Weight budget (draft):** 1 WU = 1 encoded wire byte, no witness discount.
    `MAX_TX_WEIGHT = 64_000`, `MAX_BLOCK_WEIGHT = 1_000_000`.
 4. **Coinbase:** first transaction only; **exactly one** output committing a
@@ -256,7 +263,7 @@ Live proof: a node mined 16 blocks including one 7-sat fee spend; final supply
 was 807 pq-sats = 800 subsidy + 7 fee, and boot replay from `chain.bin`
 reproduced the identical tip and supply.
 
-## 7. Seven real bugs found during development
+## 7. Nine real bugs found during development
 
 1. **Coinbase txid collision.** Height was stored in `prev_txid` but the
    signature field was empty and not committed in the sighash preimage; every
@@ -291,6 +298,21 @@ reproduced the identical tip and supply.
    with a different error. Fixed by a per-transaction `HashSet<UtxoKey>` of
    seen inputs plus non-empty input/output requirements, so both paths agree
    and return `DoubleSpend`.
+8. **Uncommitted signatures in block hash and PoW.** `header_preimage` used
+   `tx.sighash()` for every transaction, but `sighash()` excludes signatures —
+   2,420 B (ML-DSA-44) or 7,856 B (SLH-DSA-SHA2-128s) per input. Two blocks
+   differing only in witness bytes therefore collided on the same `block.hash()`
+   (breaking `BlockStore` deduplication and canonical hash identity), and a
+   relay could substitute signature bytes without invalidating PoW. Fixed by
+   committing `tx_commitment()` = SHA-256d of the full encoding including
+   length-prefixed signatures, while UTXO outpoints stay on the non-malleable
+   `sighash()`.
+9. **Node-local wall clock in timestamp consensus.** `apply_block` originally
+   enforced only `timestamp <= local_now + 7200` plus an MTP lower floor, so two
+   nodes with skewed clocks could disagree on block validity — consensus must
+   not depend on local time. Added a deterministic MTP upper bound
+   `timestamp <= median(last 11) + 7200` (reorg-safe via `UndoEntry.timestamp`),
+   retaining the wall-clock check strictly as bootstrap local policy.
 
 ## 8. Fair-launch constitution
 
