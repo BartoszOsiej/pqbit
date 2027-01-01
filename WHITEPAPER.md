@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (82/82 tests) and inspecting the code.
+> running `cargo test --release` (83/83 tests) and inspecting the code.
 
 ---
 
@@ -111,8 +111,12 @@ version 4 | locktime 4 | nin 4 | prev_txid 32 | vout 4 | sig_len 4 | sig 2420
 one frame. With ~3.8 KB signatures and coinbase outputs, an unbounded reply
 exceeded the 4 MiB frame cap after roughly a thousand blocks, so a syncing node
 could never catch up to a mature chain. Replies are now bounded twice: at most
-256 blocks **and** a 4 MiB byte budget (`block_batch`), and `gossip_round` pulls
-long chains across multiple `GETBLOCKS`/`BLOCKS` rounds.
+256 blocks **and** a 4 MiB byte budget, and `gossip_round` pulls long chains
+across multiple `GETBLOCKS`/`BLOCKS` rounds. Replies are cut from the
+canonical hash chain ending at our tip (`block_batch_canonical`), not from the
+raw block store: stashed fork blocks with heights above our tip used to be
+served in arrival order and could make the peer's sync cursor skip past
+unapplied canonical blocks.
 
 ## 4. Consensus rules implemented today
 

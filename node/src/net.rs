@@ -324,12 +324,42 @@ fn read_block(r: &mut Reader<'_>) -> Result<Block, NetError> {
 /// Select a bounded batch of blocks above `from_height` whose encoded
 /// MSG_BLOCKS payload fits in one frame. A single ML-DSA block is kilobytes,
 /// so an unbounded reply eventually exceeds MAX_MSG and breaks chain sync.
+#[cfg_attr(not(test), allow(dead_code))]
 fn block_batch(blocks: &[Block], from_height: u64) -> Vec<Block> {
     let mut batch = Vec::new();
     let mut bytes = 4usize; // u32 block count
     for b in blocks {
         if b.height <= from_height || batch.len() >= MAX_BLOCKS_PER_MSG {
             continue;
+        }
+        let size = encode_block(b).len();
+        if bytes + size > MAX_BLOCKS_BATCH_BYTES {
+            break;
+        }
+        bytes += size;
+        batch.push(b.clone());
+    }
+    batch
+}
+
+/// Select a bounded batch of *canonical* blocks above `from_height` in
+/// height order. The fork stash can hold PoW-valid stashed blocks with heights
+/// above our tip; serving those in sync replies let a peer's sync cursor jump
+/// past unapplied canonical blocks and stall a pull. Walk only the canonical
+/// hash chain ending at `tip_hash`.
+fn block_batch_canonical(store: &BlockStore, tip_hash: &str, from_height: u64) -> Vec<Block> {
+    let Some(hashes) = store.canonical_hashes(tip_hash) else {
+        return Vec::new();
+    };
+    let mut batch = Vec::new();
+    let mut bytes = 4usize; // u32 block count
+    for h in &hashes {
+        let Some(b) = store.get(h) else { continue };
+        if b.height <= from_height {
+            continue;
+        }
+        if batch.len() >= MAX_BLOCKS_PER_MSG {
+            break;
         }
         let size = encode_block(b).len();
         if bytes + size > MAX_BLOCKS_BATCH_BYTES {
@@ -901,9 +931,10 @@ pub fn handle_conn(mut stream: TcpStream, state: &NodeState) -> Result<(), NetEr
             }
             MSG_GETBLOCKS => {
                 let from = decode_u64(&m.payload)?;
+                let tip = state.chain.lock().expect("chain poisoned").tip_hash.clone();
                 let reply = {
                     let store = state.blocks.lock().expect("store poisoned");
-                    block_batch(store.as_slice(), from)
+                    block_batch_canonical(&store, &tip, from)
                 };
                 write_message(&mut stream, MSG_BLOCKS, &encode_blocks(&reply))?;
             }
@@ -1242,9 +1273,10 @@ pub fn gossip_round(peer: &str, state: &NodeState) -> Result<GossipRound, NetErr
             }
         }
     } else if our_height > their_height {
+        let tip = state.chain.lock().expect("chain poisoned").tip_hash.clone();
         let blocks = {
             let store = state.blocks.lock().expect("store poisoned");
-            block_batch(store.as_slice(), their_height)
+            block_batch_canonical(&store, &tip, their_height)
         };
         if !blocks.is_empty() {
             write_message(&mut s, MSG_BLOCKS, &encode_blocks(&blocks))?;
@@ -1564,6 +1596,24 @@ mod tests {
         assert!(b.len() > 1);
         assert!(encode_blocks(&b).len() <= MAX_BLOCKS_BATCH_BYTES);
         assert!(encode_blocks(&b).len() + encode_block(&fat[b.len()]).len() > MAX_BLOCKS_BATCH_BYTES);
+    }
+
+    #[test]
+    fn sync_replies_serve_only_canonical_blocks_in_height_order() {
+        let (st, blocks) = mined_chain(5);
+        let tip = st.tip_hash.clone();
+        let n = node_with(st, blocks.clone(), "10.0.0.31:18444");
+        // Stash a PoW-looking block with a higher height and unknown parent;
+        // it is not on our canonical chain and must never be served as if it
+        // were (in older order it could make a peer's sync cursor jump).
+        n.blocks.lock().unwrap().insert(fake_block(9, "deadbeef"));
+        let store = n.blocks.lock().unwrap();
+        let batch = block_batch_canonical(&store, &tip, 0);
+        let heights: Vec<u64> = batch.iter().map(|b| b.height).collect();
+        assert_eq!(heights, vec![1, 2, 3, 4, 5]);
+        let from2 = block_batch_canonical(&store, &tip, 2);
+        let heights2: Vec<u64> = from2.iter().map(|b| b.height).collect();
+        assert_eq!(heights2, vec![3, 4, 5]);
     }
 
     #[test]
