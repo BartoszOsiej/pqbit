@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +57,12 @@ pub const MAX_BLOCKS_PER_MSG: usize = 256;
 const MAX_BLOCKS_BATCH_BYTES: usize = MAX_MSG - 64;
 /// Max addrs accepted in one ADDR message.
 pub const MAX_ADDR_MSG: usize = 1024;
+/// Max concurrent inbound P2P connections (one thread each). Excess
+/// connections are dropped before a thread is spawned, so slow-loris floods
+/// cannot exhaust memory/threads regardless of source IP.
+pub const MAX_INBOUND_CONNS: usize = 256;
+/// Max concurrent status/explorer HTTP connections (local-only endpoint).
+pub const MAX_STATUS_CONNS: usize = 32;
 
 pub const MSG_HANDSHAKE: u8 = 0x01;
 pub const MSG_PING: u8 = 0x02;
@@ -1069,12 +1075,36 @@ refresh();setInterval(refresh,5000);
 /// 404. std-only — the JSON is hand-rolled (per repo rules), the surface is
 /// deliberately tiny: no paths beyond /status, no methods beyond GET-by-lenience,
 /// connection closes after one response.
+/// Decrements the active-connection counter when a handler exits (including
+/// on early return); the accept loop holds one permit per spawned thread.
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn(counter: &Arc<AtomicUsize>, max: usize) -> Option<ConnGuard> {
+    if counter.fetch_add(1, Ordering::AcqRel) >= max {
+        counter.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    Some(ConnGuard(Arc::clone(counter)))
+}
+
 pub fn status_server(listener: TcpListener, state: NodeState) -> std::io::Result<()> {
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(mut s) => {
+                let Some(guard) = try_acquire_conn(&active, MAX_STATUS_CONNS) else {
+                    drop(s);
+                    continue;
+                };
                 let state = state.clone();
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     let _ = handle_status_conn(&mut s, &state);
                 });
             }
@@ -1150,13 +1180,26 @@ fn handle_status_conn(stream: &mut TcpStream, state: &NodeState) -> std::io::Res
     stream.flush()
 }
 
-/// Bind + accept loop (one thread per connection).
+/// Bind + accept loop (one thread per connection, bounded by MAX_INBOUND_CONNS).
 pub fn serve(listener: TcpListener, state: NodeState) -> std::io::Result<()> {
+    serve_limited(listener, state, MAX_INBOUND_CONNS)
+}
+
+fn serve_limited(listener: TcpListener, state: NodeState, max_conns: usize) -> std::io::Result<()> {
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
+                // Drop excess connections before spawning a thread: a peer
+                // holding sockets open (slow-loris) cannot pin unbounded
+                // threads; the slot is freed when the handler thread exits.
+                let Some(guard) = try_acquire_conn(&active, max_conns) else {
+                    drop(s);
+                    continue;
+                };
                 let state = state.clone();
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     if let Err(e) = handle_conn(s, &state) {
                         if !matches!(e, NetError::RateLimited) {
                             eprintln!("pqbit-net: peer dropped: {e}");
@@ -1792,6 +1835,39 @@ mod tests {
         assert_eq!(b.best_height(), 76);
         assert_eq!(b.chain.lock().unwrap().tip_hash, tip_a);
         assert!(!b.pool.lock().unwrap().is_empty(), "bounded batch relayed");
+    }
+
+    #[test]
+    fn inbound_connection_cap_drops_excess_before_handshake() {
+        let node = node_with(ChainState::new(D), Vec::new(), "10.0.0.29:18444");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let _ = serve_limited(listener, node, 1);
+        });
+        let mut c1 = TcpStream::connect(&addr).unwrap();
+        c1.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        write_message(&mut c1, MSG_HANDSHAKE, &encode_handshake(MAGIC, VERSION, 0)).unwrap();
+        let m = read_message(&mut c1).expect("first connection handshakes");
+        assert_eq!(m.kind, MSG_HANDSHAKE);
+        // The first handler is now blocked reading its next frame and holds
+        // the only permit; a second connection must be dropped silently.
+        let mut c2 = TcpStream::connect(&addr).unwrap();
+        c2.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let _ = write_message(&mut c2, MSG_HANDSHAKE, &encode_handshake(MAGIC, VERSION, 0));
+        match read_message(&mut c2) {
+            Err(NetError::Io(e))
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                ) => {}
+            other => panic!(
+                "excess connection must be dropped, got {:?}",
+                other.map(|m| m.kind)
+            ),
+        }
+        drop(c1);
     }
 
     #[test]
