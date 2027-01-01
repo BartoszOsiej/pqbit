@@ -395,6 +395,11 @@ impl Mempool {
     /// (their prevouts are now confirmed in the chain), then cascade-drop any
     /// pooled tx conflicting with a mined prevout.
     pub fn remove_mined(&mut self, tx: &Transaction) {
+        self.remove_mined_one(tx);
+        self.recompute_depths();
+    }
+
+    fn remove_mined_one(&mut self, tx: &Transaction) {
         let txid = hex::encode(tx.sighash());
         // Detach from parent's child list before unlinking children.
         for kids in self.children.values_mut() {
@@ -431,45 +436,60 @@ impl Mempool {
         for id in to_drop {
             self.drop_tx(&id);
         }
-        // Children of the mined tx stay in the pool; recompute depths because
-        // their unconfirmed ancestor count just dropped by one (or more).
-        self.recompute_depths();
     }
 
     /// Drain every pooled tx that appears in a mined block (and conflicts).
+    /// Depth recomputation runs once after the whole batch, not per tx.
     pub fn remove_mined_txs(&mut self, block: &crate::chain::Block) {
         for tx in &block.transactions {
-            self.remove_mined(tx);
+            self.remove_mined_one(tx);
         }
+        self.recompute_depths();
     }
 
-    /// Recompute unconfirmed ancestor depths from the parent/child graph.
+    /// Recompute unconfirmed ancestor depths from the parent/child graph using
+    /// a topological (Kahn) pass. A tx with several unconfirmed parents gets
+    /// `1 + max(parent depths)`; the previous DFS-from-roots marked a shared
+    /// child on its first visit and could undercount the longest path, letting
+    /// a later child bypass MAX_CHAIN_DEPTH after a mined block was removed.
     fn recompute_depths(&mut self) {
         self.depth.clear();
-        let mut roots: Vec<String> = self
-            .txs
-            .keys()
-            .filter(|id| {
-                !self
-                    .children
-                    .values()
-                    .any(|kids| kids.iter().any(|k| k == *id))
-            })
-            .cloned()
-            .collect();
-        roots.sort();
-        let mut stack: Vec<(String, u8)> = roots.into_iter().map(|id| (id, 0)).collect();
-        let mut visited: HashSet<String> = HashSet::new();
-        while let Some((id, d)) = stack.pop() {
-            if !visited.insert(id.clone()) {
-                continue;
-            }
-            self.depth.insert(id.clone(), d);
-            if let Some(kids) = self.children.get(&id) {
-                for kid in kids {
-                    stack.push((kid.clone(), d.saturating_add(1)));
+        for id in self.txs.keys() {
+            self.depth.insert(id.clone(), 0);
+        }
+        let mut indegree: HashMap<String, usize> =
+            self.txs.keys().map(|id| (id.clone(), 0usize)).collect();
+        for kids in self.children.values() {
+            for kid in kids {
+                if let Some(deg) = indegree.get_mut(kid) {
+                    *deg += 1;
                 }
             }
+        }
+        let mut ready: Vec<String> = indegree
+            .iter()
+            .filter(|(_, &d)| d == 0)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ready.sort();
+        while let Some(id) = ready.pop() {
+            let d = self.depth.get(&id).copied().unwrap_or(0);
+            if let Some(kids) = self.children.get(&id).cloned() {
+                for kid in kids {
+                    let nd = d.saturating_add(1);
+                    let entry = self.depth.entry(kid.clone()).or_insert(0);
+                    if nd > *entry {
+                        *entry = nd;
+                    }
+                    if let Some(deg) = indegree.get_mut(&kid) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.push(kid);
+                        }
+                    }
+                }
+            }
+            indegree.remove(&id);
         }
     }
 
@@ -1132,6 +1152,48 @@ mod tests {
         pool.remove_mined(&parent);
         assert_eq!(pool.len(), 1);
         assert_eq!(pool.depth[&hex::encode(child.sighash())], 0);
+    }
+
+    #[test]
+    fn recompute_depths_uses_longest_parent_path_for_multi_parent_tx() {
+        let mut pool = Mempool::new();
+        let mut ids = vec!["r".to_string(), "x".to_string(), "m".to_string()];
+        for i in 1..=8u8 {
+            ids.push(format!("p{i}"));
+        }
+        for id in &ids {
+            pool.txs.insert(id.clone(), Transaction::default());
+            pool.order.push(id.clone());
+            pool.fees.insert(id.clone(), 0);
+        }
+        for i in 1..=8u8 {
+            let parent = if i == 1 {
+                "r".to_string()
+            } else {
+                format!("p{}", i - 1)
+            };
+            pool.children
+                .entry(parent)
+                .or_default()
+                .push(format!("p{i}"));
+        }
+        // m spends outputs of both x (root, depth 0) and p8 (depth 8).
+        pool.children
+            .entry("x".to_string())
+            .or_default()
+            .push("m".to_string());
+        pool.children
+            .entry("p8".to_string())
+            .or_default()
+            .push("m".to_string());
+
+        pool.recompute_depths();
+        assert_eq!(pool.depth.get("p8"), Some(&8));
+        assert_eq!(
+            pool.depth.get("m"),
+            Some(&9),
+            "multi-parent tx depth is 1 + max(parent depths), not first visit"
+        );
     }
 
     #[test]
