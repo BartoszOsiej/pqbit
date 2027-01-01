@@ -1619,6 +1619,56 @@ mod tests {
         assert!(w > 7_000); // 7956 WU = 48.5x a 164 WU legacy 1-in/1-out spend
     }
 
+    /// Measurement backing WHITEPAPER §4.1 / §9: SLH-DSA verification is
+    /// hash-based and slower than ML-DSA, so worst-case block verification
+    /// CPU is measured rather than assumed. Timing is printed, not asserted
+    /// (machine-dependent); the test checks both schemes verify correctly.
+    #[test]
+    fn pq_verification_cost_measurement() {
+        use std::time::Instant;
+        let n = 20u32;
+        let mut ml_us = 0u128;
+        let mut slh_us = 0u128;
+        for algo in [SigAlgo::MlDsa44, SigAlgo::SlhDsaSha2_128s] {
+            let kp = generate_pq_keypair(algo).unwrap();
+            let msg = b"pqbit verification cost probe";
+            let sig = pqbit_core::sign_pq(algo, &kp.secret_key.bytes, msg).unwrap();
+            let t0 = Instant::now();
+            for _ in 0..n {
+                assert!(pqbit_core::verify_pq(algo, &kp.public_key.bytes, msg, &sig).unwrap());
+            }
+            let us = t0.elapsed().as_micros() / n as u128;
+            match algo {
+                SigAlgo::MlDsa44 => {
+                    ml_us = us;
+                    assert_eq!(kp.public_key.bytes.len(), ML_DSA_44_PK_BYTES);
+                    assert_eq!(sig.len(), ML_DSA_44_SIG_BYTES);
+                }
+                SigAlgo::SlhDsaSha2_128s => {
+                    slh_us = us;
+                    assert_eq!(kp.public_key.bytes.len(), SLH_DSA_SHA2_128S_PK_BYTES);
+                    assert_eq!(sig.len(), pqbit_core::SLH_DSA_SHA2_128S_SIG_BYTES);
+                }
+            }
+            println!(
+                "verify {algo:?}: {us} us/tx (pk {} B, sig {} B)",
+                kp.public_key.bytes.len(),
+                sig.len()
+            );
+        }
+        // Worst case at MAX_BLOCK_WEIGHT: 1-in/1-out 3800 WU (ML-DSA) or
+        // 7956 WU (SLH-DSA) per spend, coinbase excluded.
+        let ml_txs = MAX_BLOCK_WEIGHT / 3_800;
+        let slh_txs = MAX_BLOCK_WEIGHT / 7_956;
+        println!(
+            "max-weight block verify budget: ML-DSA ~{} ms ({} txs), SLH-DSA ~{} ms ({} txs)",
+            ml_txs as u128 * ml_us / 1000,
+            ml_txs,
+            slh_txs as u128 * slh_us / 1000,
+            slh_txs
+        );
+    }
+
     #[test]
     fn fees_are_paid_to_miner_not_burned() {
         use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};

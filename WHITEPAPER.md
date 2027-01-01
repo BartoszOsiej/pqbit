@@ -8,9 +8,9 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); several policy constants
 > are explicitly undecided. The PoW function is settled on SHA-256d, the target
-> block interval on 5 minutes, and the weight budget constants are final (§4).
-> Everything below is verifiable by running `cargo test --release` (87/87 tests)
-> and inspecting the code.
+> block interval on 5 minutes, the weight budget constants are final, and
+> SLH-DSA verification cost is measured (§4). Everything below is verifiable by
+> running `cargo test --release` (88/88 tests) and inspecting the code.
 
 ---
 
@@ -178,6 +178,17 @@ unapplied canonical blocks.
 per block, far below the 4 MiB wire frame and bounding per-block PQ verification
 CPU. Both weight caps are enforced in `validate_tx_io` and `apply_block` — a
 path that shares code with the mempool's admission check.
+
+**Measured verification cost (release build, dev machine, `cargo test --release
+pq_verification_cost_measurement -- --nocapture`):** ML-DSA-44 ≈ 238 µs per
+spend verification, SLH-DSA-SHA2-128s ≈ 1,664 µs (≈7× slower, hash-based). At
+the full weight cap that is ≈63 ms for a block of 263 ML-DSA-44 spends versus
+≈208 ms for 125 SLH-DSA-SHA2-128s spends — a ≈3.3× worst-case CPU difference
+priced by only 2.1× more weight (7,956 vs 3,800 WU). Both are far below the
+300 s block interval, so no consensus verification cap is needed at v1. The fee
+market still prices data correctly: an SLH spend pays 2.1× the fee rate of an
+ML spend, and a 10× slower device still validates the worst-case block in
+≈2 s. Sync over exclusively SLH-DSA history costs ≈1.66 ms per spend.
 
 ## 5. State management, reorgs, and durability
 
@@ -415,14 +426,12 @@ None of these are finalized.
 
 ## 9. Open problems
 
-1. **SLH-DSA verification cost** (7,856 B signatures, hash-based verification)
-   on constrained hardware and its effect on fee markets.
-2. **Mempool policy:** RBF, CPFP package eviction, feerate-based eviction, and
+1. **Mempool policy:** RBF, CPFP package eviction, feerate-based eviction, and
    a minimum relay feerate (chained transaction admission with bounded depth is
    implemented).
-3. **State commitments:** UTXO commitments / accumulator design to let light
+2. **State commitments:** UTXO commitments / accumulator design to let light
    clients verify state without downloading full history.
-4. **Formal review:** the core is MIT-licensed and test-covered but has **not**
+3. **Formal review:** the core is MIT-licensed and test-covered but has **not**
    been independently audited. Do not run it with real value.
 
 ## 10. Reproducing the measurements
