@@ -25,6 +25,54 @@ impl SigAlgo {
             SigAlgo::SlhDsaSha2_128s => Algorithm::SLH_DSA_SHA2_128S,
         }
     }
+
+    /// Exact serialized verifying-key length in bytes (FIPS 204 / 205).
+    pub fn pubkey_bytes(self) -> usize {
+        match self {
+            SigAlgo::MlDsa44 => ML_DSA_44_PK_BYTES,
+            SigAlgo::SlhDsaSha2_128s => SLH_DSA_SHA2_128S_PK_BYTES,
+        }
+    }
+
+    /// Exact serialized signature length in bytes (FIPS 204 / 205).
+    pub fn signature_bytes(self) -> usize {
+        match self {
+            SigAlgo::MlDsa44 => ML_DSA_44_SIG_BYTES,
+            SigAlgo::SlhDsaSha2_128s => SLH_DSA_SHA2_128S_SIG_BYTES,
+        }
+    }
+}
+
+/// ML-DSA-44 verifying key size in bytes (FIPS 204).
+pub const ML_DSA_44_PK_BYTES: usize = 1312;
+/// ML-DSA-44 signature size in bytes (FIPS 204).
+pub const ML_DSA_44_SIG_BYTES: usize = 2420;
+/// SLH-DSA-SHA2-128s verifying key size in bytes (FIPS 205).
+pub const SLH_DSA_SHA2_128S_PK_BYTES: usize = 32;
+/// SLH-DSA-SHA2-128s signature size in bytes (FIPS 205).
+pub const SLH_DSA_SHA2_128S_SIG_BYTES: usize = 7856;
+
+/// Resolve the output's signature algorithm from its committed verifying key.
+///
+/// pqbit day-one output types are discriminated by key length alone (no extra
+/// witness byte, no new wire fields, no script interpreter): 1312 B = ML-DSA-44,
+/// 32 B = SLH-DSA-SHA2-128s. Any other length is rejected as unspendable.
+/// Both lengths are fixed by FIPS 204/205, so the mapping is unambiguous.
+pub fn algo_for_pubkey(pubkey: &[u8]) -> Option<SigAlgo> {
+    match pubkey.len() {
+        ML_DSA_44_PK_BYTES => Some(SigAlgo::MlDsa44),
+        SLH_DSA_SHA2_128S_PK_BYTES => Some(SigAlgo::SlhDsaSha2_128s),
+        _ => None,
+    }
+}
+
+/// Resolve the algorithm from an exact serialized signature length.
+pub fn algo_for_sig_len(len: usize) -> Option<SigAlgo> {
+    match len {
+        ML_DSA_44_SIG_BYTES => Some(SigAlgo::MlDsa44),
+        SLH_DSA_SHA2_128S_SIG_BYTES => Some(SigAlgo::SlhDsaSha2_128s),
+        _ => None,
+    }
 }
 
 /// A quantum-resistant UTXO.
@@ -171,6 +219,31 @@ mod tests {
             kp.public_key.bytes.len(),
             bitcoinpqc::public_key_size(Algorithm::ML_DSA_44)
         );
+    }
+
+    #[test]
+    fn slh_dsa_keygen_sign_verify_roundtrip_and_sizes() {
+        let kp = generate_pq_keypair(SigAlgo::SlhDsaSha2_128s).expect("keygen");
+        let msg = b"pqbit day-one SLH-DSA output";
+        let sig = sign_pq(SigAlgo::SlhDsaSha2_128s, &kp.secret_key.bytes, msg).expect("sign");
+        assert_eq!(kp.public_key.bytes.len(), bitcoinpqc::public_key_size(Algorithm::SLH_DSA_SHA2_128S));
+        assert_eq!(sig.len(), bitcoinpqc::signature_size(Algorithm::SLH_DSA_SHA2_128S));
+        assert_eq!(algo_for_pubkey(&kp.public_key.bytes), Some(SigAlgo::SlhDsaSha2_128s));
+        assert_eq!(algo_for_sig_len(sig.len()), Some(SigAlgo::SlhDsaSha2_128s));
+        assert!(verify_pq(SigAlgo::SlhDsaSha2_128s, &kp.public_key.bytes, msg, &sig).expect("verify"));
+        assert!(!verify_pq(SigAlgo::SlhDsaSha2_128s, &kp.public_key.bytes, b"tampered", &sig).expect("verify"));
+    }
+
+    #[test]
+    fn output_type_discrimination_is_unambiguous() {
+        let ml = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let slh = generate_pq_keypair(SigAlgo::SlhDsaSha2_128s).unwrap();
+        assert_eq!(algo_for_pubkey(&ml.public_key.bytes), Some(SigAlgo::MlDsa44));
+        assert_eq!(algo_for_pubkey(&slh.public_key.bytes), Some(SigAlgo::SlhDsaSha2_128s));
+        assert_eq!(algo_for_pubkey(&[0u8; 33]), None);
+        assert_eq!(algo_for_sig_len(ML_DSA_44_SIG_BYTES), Some(SigAlgo::MlDsa44));
+        assert_eq!(algo_for_sig_len(SLH_DSA_SHA2_128S_SIG_BYTES), Some(SigAlgo::SlhDsaSha2_128s));
+        assert_eq!(algo_for_sig_len(64), None);
     }
 
     #[test]

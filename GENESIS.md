@@ -41,7 +41,7 @@ Proposed by: Hartwell Labs (Bartosz Osiej, founder) · 2026-09-20
 1. **PoW algorithm.** CPU-friendly maximizes early distribution but botnets exist; ASIC-resistant claims age badly. Leaning memory-hard, not ASIC-*proof* — nothing is.
 2. **Block size / PQ weight budget.** ML-DSA sigs are ~37× larger than Schnorr. Compact blocks + UTXO commitments help, but the right block weight unit is an open modeling problem. *Draft v0.1 implemented in `node/src/chain.rs`: 1 WU = 1 encoded wire byte, `MAX_TX_WEIGHT = 64_000`, `MAX_BLOCK_WEIGHT = 1_000_000` (no witness discount). Measured on real ML-DSA-44 signatures: 2420 B sig (37.8× 64 B Schnorr), 1-in/1-out tx 3800 WU vs 164 WU legacy (23.2×). Final genesis constant still open for review.*
 3. **5 vs 10 minute blocks.** Shorter = faster confirmations, more orphan risk. Testnet will decide.
-4. **SLH-DSA rollout.** Day-one alt output type, or ML-DSA-only at genesis with SLH-DSA added by soft-flag later? (Leaning: day one — "born safe" should not have an asterisk.)
+4. **SLH-DSA rollout.** *Resolved toward day one in the node implementation:* two output types distinguished solely by committed verifying-key length — 1312 B = ML-DSA-44 (FIPS 204), 32 B = SLH-DSA-SHA2-128s (FIPS 205). The input's signature algorithm and exact signature length (2420 B / 7856 B) are bound to the prevout's key type, so cross-algorithm signatures are rejected without a script interpreter or new wire fields. Measured 1-in/1-out weight: 3800 WU (ML-DSA-44) vs 7956 WU (SLH-DSA-SHA2-128s) vs 164 WU legacy. `wallet --algo slh-dsa-sha2-128s` generates day-one conservative addresses; **no ECDSA fallback**. Still open for community review before genesis.
 
 ## 5. What is NOT being decided here
 

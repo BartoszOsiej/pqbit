@@ -12,8 +12,28 @@ mod store;
 
 use chain::{mine_block, Block, ChainState};
 use clap::{Parser, Subcommand};
-use pqbit_core::{generate_pq_keypair, SigAlgo};
+use pqbit_core::{algo_for_pubkey, generate_pq_keypair, SigAlgo};
 use std::sync::Arc;
+
+/// Selectable day-one PQ output type (FIPS 204 / FIPS 205).
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum PqAlgo {
+    /// ML-DSA-44 (1312 B key, 2420 B sig) — compact, fast
+    #[value(name = "ml-dsa-44")]
+    MlDsa44,
+    /// SLH-DSA-SHA2-128s (32 B key, 7856 B sig) — conservative hash-based
+    #[value(name = "slh-dsa-sha2-128s")]
+    SlhDsaSha2_128s,
+}
+
+impl PqAlgo {
+    fn sig_algo(self) -> SigAlgo {
+        match self {
+            PqAlgo::MlDsa44 => SigAlgo::MlDsa44,
+            PqAlgo::SlhDsaSha2_128s => SigAlgo::SlhDsaSha2_128s,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -77,6 +97,9 @@ enum Cmd {
         /// Write keys to files instead of stdout (pqbit.pk / pqbit.sk)
         #[arg(long, default_value_t = false)]
         write: bool,
+        /// PQ signature scheme for the generated address
+        #[arg(long, value_enum, default_value = "ml-dsa-44")]
+        algo: PqAlgo,
     },
     /// Show balance for a payout address (public key hex) by scanning an
     /// UTXO-export file (plain text, one `value pubkey_hex` per line; written
@@ -213,8 +236,9 @@ fn main() {
                 println!("  utxo dump : {path}");
             }
         }
-        Cmd::Wallet { write } => {
-            let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
+        Cmd::Wallet { write, algo } => {
+            let sig_algo = algo.sig_algo();
+            let kp = generate_pq_keypair(sig_algo).expect("keygen");
             if write {
                 use std::io::Write;
                 let mut pk = std::fs::File::create("pqbit.pk").expect("create pk");
@@ -228,7 +252,13 @@ fn main() {
                 );
                 println!("chmod 600 pqbit.sk recommended");
             } else {
-                println!("pqbit wallet (ML-DSA-44 / FIPS 204)");
+                println!(
+                    "pqbit wallet ({})",
+                    match sig_algo {
+                        SigAlgo::MlDsa44 => "ML-DSA-44 / FIPS 204",
+                        SigAlgo::SlhDsaSha2_128s => "SLH-DSA-SHA2-128s / FIPS 205",
+                    }
+                );
                 println!();
                 println!("  public key (payout address):");
                 println!("    {}", hex::encode(&kp.public_key.bytes));
@@ -282,7 +312,7 @@ key signs spends. Re-run with --write to store as files."
             to,
             out,
         } => {
-            use pqbit_core::{sign_pq, verify_pq, SigAlgo, Transaction, TxIn, TxOut};
+            use pqbit_core::{sign_pq, verify_pq, Transaction, TxIn, TxOut};
             use std::io::Write;
 
             let sk_hex = std::fs::read_to_string(&sk)
@@ -329,18 +359,16 @@ key signs spends. Re-run with --write to store as files."
                 }],
                 locktime: 0,
             };
-            tx.inputs[0].signature =
-                sign_pq(SigAlgo::MlDsa44, &sk_bytes, &tx.sighash()).expect("sign");
+            let pk_bytes = hex::decode(&pk_hex).expect("pk hex");
+            let algo = algo_for_pubkey(&pk_bytes).unwrap_or_else(|| {
+                eprintln!("ERROR: public key is not a supported PQ output type");
+                std::process::exit(1);
+            });
+            tx.inputs[0].signature = sign_pq(algo, &sk_bytes, &tx.sighash()).expect("sign");
 
             // self-check before writing: the spend must verify against our own pk
-            let pk_bytes = hex::decode(&pk_hex).expect("pk hex");
-            let ok = verify_pq(
-                SigAlgo::MlDsa44,
-                &pk_bytes,
-                &tx.sighash(),
-                &tx.inputs[0].signature,
-            )
-            .unwrap_or(false);
+            let ok = verify_pq(algo, &pk_bytes, &tx.sighash(), &tx.inputs[0].signature)
+                .unwrap_or(false);
             if !ok {
                 eprintln!("ERROR: signed tx failed self-verification against {pk} — aborting");
                 std::process::exit(1);
@@ -455,17 +483,27 @@ key signs spends. Re-run with --write to store as files."
             drop(stream);
         }
         Cmd::SelfTest => {
-            let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
             let msg = b"pqbit selftest";
-            let sig =
-                pqbit_core::sign_pq(SigAlgo::MlDsa44, &kp.secret_key.bytes, msg).expect("sign");
-            let ok = pqbit_core::verify_pq(SigAlgo::MlDsa44, &kp.public_key.bytes, msg, &sig)
-                .expect("verify");
-            println!(
-                "ML-DSA-44 keygen/sign/verify: {}",
-                if ok { "PASS" } else { "FAIL" }
-            );
-            std::process::exit(if ok { 0 } else { 1 });
+            let mut all_ok = true;
+            for algo in [SigAlgo::MlDsa44, SigAlgo::SlhDsaSha2_128s] {
+                let kp = generate_pq_keypair(algo).expect("keygen");
+                let sig = pqbit_core::sign_pq(algo, &kp.secret_key.bytes, msg).expect("sign");
+                let ok = pqbit_core::verify_pq(algo, &kp.public_key.bytes, msg, &sig)
+                    .expect("verify")
+                    && algo_for_pubkey(&kp.public_key.bytes) == Some(algo);
+                println!(
+                    "{} keygen/sign/verify (pk {} B, sig {} B): {}",
+                    match algo {
+                        SigAlgo::MlDsa44 => "ML-DSA-44",
+                        SigAlgo::SlhDsaSha2_128s => "SLH-DSA-SHA2-128s",
+                    },
+                    algo.pubkey_bytes(),
+                    algo.signature_bytes(),
+                    if ok { "PASS" } else { "FAIL" }
+                );
+                all_ok &= ok;
+            }
+            std::process::exit(if all_ok { 0 } else { 1 });
         }
         Cmd::Serve {
             blocks,

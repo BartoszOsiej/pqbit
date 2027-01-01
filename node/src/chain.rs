@@ -4,7 +4,7 @@
 //! difficulty expressed as leading zero bits, UTXO accounting with ML-DSA-44
 //! spend authorization via pqbit-core. Phase-2 skeleton a real p2p node grows from.
 
-use pqbit_core::{verify_pq, SigAlgo, Transaction, TxIn, TxOut};
+use pqbit_core::{algo_for_pubkey, verify_pq, Transaction, TxIn, TxOut};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
@@ -89,10 +89,14 @@ pub fn coinbase(pubkey: Vec<u8>, reward: u64, height: u64) -> Transaction {
 
 /// ML-DSA-44 verifying key size in bytes (FIPS 204). Outputs must commit a
 /// well-formed PQ key or the funds would be permanently unspendable.
-pub const ML_DSA_44_PK_BYTES: usize = 1312;
+#[allow(unused_imports)]
+pub use pqbit_core::ML_DSA_44_PK_BYTES;
+/// SLH-DSA-SHA2-128s verifying key size in bytes (FIPS 205).
+#[allow(unused_imports)]
+pub use pqbit_core::SLH_DSA_SHA2_128S_PK_BYTES;
 /// ML-DSA-44 signature size in bytes (FIPS 204) — 37.8x a 64-byte Schnorr sig.
-#[allow(dead_code)] // weight-model reference constant, asserted in tests
-pub const ML_DSA_44_SIG_BYTES: usize = 2420;
+#[allow(unused_imports)]
+pub use pqbit_core::ML_DSA_44_SIG_BYTES;
 /// Schnorr / ECDSA signature size for comparison (not supported by pqbit).
 #[allow(dead_code)]
 pub const LEGACY_SIG_BYTES: usize = 64;
@@ -150,7 +154,7 @@ impl std::fmt::Display for NodeError {
             NodeError::BadSignature => "PQ signature invalid",
             NodeError::DoubleSpend => "UTXO spent twice or output collides",
             NodeError::UnknownUtxo => "input references unknown UTXO",
-            NodeError::BadPubKey => "output pubkey is not an ML-DSA-44 key",
+            NodeError::BadPubKey => "output pubkey is not a supported PQ key (ML-DSA-44 or SLH-DSA-SHA2-128s)",
             NodeError::TooHeavy => "tx or block exceeds PQ weight budget",
         };
         f.write_str(s)
@@ -255,7 +259,7 @@ impl ChainState {
             if idx == 0 {
                 // coinbase: no inputs to verify, mints reward
                 let out = tx.outputs.first().ok_or(NodeError::Overspend)?;
-                if out.pubkey.len() != ML_DSA_44_PK_BYTES {
+                if algo_for_pubkey(&out.pubkey).is_none() {
                     return Err(NodeError::BadPubKey);
                 }
                 minted = out.value;
@@ -447,7 +451,15 @@ fn validate_tx_io(
     for txin in &tx.inputs {
         let key = (hex::encode(txin.prev_txid), txin.vout);
         let (value, pubkey) = lookup(&key).ok_or(NodeError::UnknownUtxo)?;
-        let ok = verify_pq(SigAlgo::MlDsa44, &pubkey, &sighash, &txin.signature)
+        // The committed output key's length IS the output type (day-one dual
+        // PQ outputs): 1312 B = ML-DSA-44, 32 B = SLH-DSA-SHA2-128s. Bind the
+        // signature algorithm and its exact length to that key so a signature
+        // from the other scheme can never authorize a spend.
+        let algo = algo_for_pubkey(&pubkey).ok_or(NodeError::BadPubKey)?;
+        if txin.signature.len() != algo.signature_bytes() {
+            return Err(NodeError::BadSignature);
+        }
+        let ok = verify_pq(algo, &pubkey, &sighash, &txin.signature)
             .map_err(|_| NodeError::BadSignature)?;
         if !ok {
             return Err(NodeError::BadSignature);
@@ -458,7 +470,7 @@ fn validate_tx_io(
     }
     let mut output_sum = 0u64;
     for out in &tx.outputs {
-        if out.pubkey.len() != ML_DSA_44_PK_BYTES {
+        if algo_for_pubkey(&out.pubkey).is_none() {
             return Err(NodeError::BadPubKey);
         }
         output_sum = output_sum
@@ -485,7 +497,7 @@ pub fn mine_block(mut block: Block, difficulty: u32, max_nonce: u64) -> Option<B
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pqbit_core::generate_pq_keypair;
+    use pqbit_core::{generate_pq_keypair, SigAlgo};
 
     const D: u32 = 8; // testnet-toy difficulty: 8 leading zero bits
 
@@ -1102,5 +1114,199 @@ mod tests {
             st.utxos.len()
         );
         assert_eq!(before.tip_height, n);
+    }
+
+    #[test]
+    fn day_one_slh_dsa_output_spend_roundtrip() {
+        use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
+        let slh = generate_pq_keypair(SigAlgo::SlhDsaSha2_128s).unwrap();
+        let ml = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        assert_eq!(slh.public_key.bytes.len(), SLH_DSA_SHA2_128S_PK_BYTES);
+
+        let mut st = ChainState::new(D);
+        let cb = mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![coinbase(slh.public_key.bytes.clone(), 50, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&cb, 50).unwrap();
+        assert_eq!(st.utxos.len(), 1);
+
+        let cb_sighash = cb.transactions[0].sighash();
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: cb_sighash,
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 50,
+                pubkey: ml.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature =
+            sign_pq(SigAlgo::SlhDsaSha2_128s, &slh.secret_key.bytes, &spend.sighash()).unwrap();
+        assert_eq!(
+            spend.inputs[0].signature.len(),
+            pqbit_core::SLH_DSA_SHA2_128S_SIG_BYTES
+        );
+        st.validate_spend(&spend).expect("SLH-DSA spend validates");
+
+        let blk2 = mine_block(
+            Block {
+                height: 2,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: 1_700_000_001,
+                transactions: vec![coinbase(ml.public_key.bytes.clone(), 50, 2), spend.clone()],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&blk2, 50).unwrap();
+        assert_eq!(st.tip_height, 2);
+        assert_eq!(st.total_supply, 100);
+        assert!(st.utxos.contains_key(&(hex::encode(spend.sighash()), 0)));
+        assert_eq!(st.roll_back_to(1), 1);
+        assert_eq!(st.utxos.len(), 1);
+        assert_eq!(st.total_supply, 50);
+    }
+
+    #[test]
+    fn cross_algorithm_signatures_are_rejected() {
+        use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
+        let slh = generate_pq_keypair(SigAlgo::SlhDsaSha2_128s).unwrap();
+        let ml = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+
+        // Case A: UTXO commits ML-DSA-44 key, attacker signs with SLH-DSA key.
+        let mut st = ChainState::new(D);
+        let cb_ml = mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![coinbase(ml.public_key.bytes.clone(), 50, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&cb_ml, 50).unwrap();
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: cb_ml.transactions[0].sighash(),
+                vout: 0,
+                signature: sign_pq(
+                    SigAlgo::SlhDsaSha2_128s,
+                    &slh.secret_key.bytes,
+                    &[0u8; 32],
+                )
+                .unwrap(),
+            }],
+            outputs: vec![TxOut {
+                value: 50,
+                pubkey: slh.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature =
+            sign_pq(SigAlgo::SlhDsaSha2_128s, &slh.secret_key.bytes, &spend.sighash()).unwrap();
+        assert_eq!(st.validate_spend(&spend), Err(NodeError::BadSignature));
+
+        // Case B: UTXO commits SLH-DSA key, attacker signs with ML-DSA key.
+        let mut st2 = ChainState::new(D);
+        let cb_slh = mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![coinbase(slh.public_key.bytes.clone(), 50, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st2.apply_block(&cb_slh, 50).unwrap();
+        let mut spend2 = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: cb_slh.transactions[0].sighash(),
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 50,
+                pubkey: ml.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend2.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &ml.secret_key.bytes, &spend2.sighash()).unwrap();
+        assert_eq!(st2.validate_spend(&spend2), Err(NodeError::BadSignature));
+
+        // Valid signature, but a non-standard 33-byte output key is rejected
+        // as BadPubKey (a 32-byte ECDSA-style key is SLH-DSA here, so length
+        // alone discriminates the two day-one output types).
+        let mut bad = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: cb_ml.transactions[0].sighash(),
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 50,
+                pubkey: vec![0x02; 33],
+            }],
+            locktime: 0,
+        };
+        bad.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &ml.secret_key.bytes, &bad.sighash()).unwrap();
+        assert_eq!(st.validate_spend(&bad), Err(NodeError::BadPubKey));
+    }
+
+    #[test]
+    fn slh_dsa_weight_budget_measurement() {
+        use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
+        let a = generate_pq_keypair(SigAlgo::SlhDsaSha2_128s).unwrap();
+        let b = generate_pq_keypair(SigAlgo::SlhDsaSha2_128s).unwrap();
+        let mut tx = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: [9u8; 32],
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 50,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        tx.inputs[0].signature =
+            sign_pq(SigAlgo::SlhDsaSha2_128s, &a.secret_key.bytes, &tx.sighash()).unwrap();
+        let w = tx_weight(&tx);
+        println!(
+            "SLH-DSA-SHA2-128s 1-in/1-out tx = {} WU (pk {} B, sig {} B); MAX_TX_WEIGHT={}",
+            w,
+            a.public_key.bytes.len(),
+            tx.inputs[0].signature.len(),
+            MAX_TX_WEIGHT
+        );
+        assert!(w < MAX_TX_WEIGHT);
+        assert!(w > 7_000); // 7956 WU = 48.5x a 164 WU legacy 1-in/1-out spend
     }
 }

@@ -919,7 +919,7 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   <div class="card"><div class="k">Blocks stored</div><div class="v" id="blocks">-</div></div>
   <div class="card"><div class="k">Fork stash (non-canonical)</div><div class="v" id="forks">-</div></div>
   <div class="card wide"><div class="k">Tip hash</div><div class="v sm" id="hash">-</div></div>
-  <div class="card wide"><div class="k">Signature algorithm</div><div class="v sm">ML-DSA-44 (FIPS 204) - no ECDSA fallback</div></div>
+  <div class="card wide"><div class="k">Signature algorithms</div><div class="v sm">ML-DSA-44 (FIPS 204) + SLH-DSA-SHA2-128s (FIPS 205) - no ECDSA fallback</div></div>
   <div class="card wide"><div class="k">Node status</div><div class="v sm" id="node">connecting...</div></div>
 </div>
 <footer>pqbit - quantum-resistant from genesis - <a href="/status">raw JSON</a></footer>
@@ -1007,7 +1007,7 @@ fn handle_status_conn(stream: &mut TcpStream, state: &NodeState) -> std::io::Res
         (
             "200 OK",
             format!(
-                "{{\"magic\":\"PQBT\",\"wire_version\":{},\"tip_height\":{},\"tip_hash\":\"{}\",\"total_supply\":{},\"difficulty\":{},\"mempool_size\":{},\"blocks_stored\":{},\"forks_stashed\":{},\"peers_known\":{},\"sig_algo\":\"ML-DSA-44\",\"status\":\"ok\"}}",
+                "{{\"magic\":\"PQBT\",\"wire_version\":{},\"tip_height\":{},\"tip_hash\":\"{}\",\"total_supply\":{},\"difficulty\":{},\"mempool_size\":{},\"blocks_stored\":{},\"forks_stashed\":{},\"peers_known\":{},\"sig_algo\":\"ML-DSA-44+SLH-DSA-SHA2-128s\",\"status\":\"ok\"}}",
                 VERSION,
                 chain.tip_height,
                 chain.tip_hash,
@@ -1645,7 +1645,7 @@ mod tests {
         let resp = get("/status");
         assert!(resp.starts_with("HTTP/1.1 200 OK"));
         assert!(resp.contains("\"tip_height\":2"));
-        assert!(resp.contains("\"sig_algo\":\"ML-DSA-44\""));
+        assert!(resp.contains("\"sig_algo\":\"ML-DSA-44+SLH-DSA-SHA2-128s\""));
         assert!(resp.contains("\"status\":\"ok\""));
 
         let miss = get("/nope");
