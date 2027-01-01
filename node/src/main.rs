@@ -216,7 +216,7 @@ fn main() {
             };
             let t0 = std::time::Instant::now();
             for i in 1..=blocks {
-                let blk = Block {
+                let mut blk = Block {
                     height: st.tip_height + 1,
                     prev_hash: st.tip_hash.clone(),
                     timestamp: std::time::SystemTime::now()
@@ -228,8 +228,14 @@ fn main() {
                         reward,
                         st.tip_height + 1,
                     )],
+                    utxo_root: String::new(),
+
                     nonce: 0,
                 };
+                let mut cloned = st.clone();
+                cloned.difficulty = 0;
+                let _ = cloned.apply_block(&blk, reward);
+                blk.utxo_root = cloned.utxo_root();
                 let mined = mine_block(blk, difficulty, 200_000_000).expect("mining budget");
                 let h = mined.hash();
                 let took = t0.elapsed().as_secs_f64();
@@ -593,7 +599,7 @@ key signs spends. Re-run with --write to store as files."
                 std::sync::Mutex::new(store::BlockStore::from_canonical(loaded_blocks)),
             );
             for i in 1..=blocks {
-                let blk = chain::Block {
+                let mut blk = chain::Block {
                     height: st.tip_height + 1,
                     prev_hash: st.tip_hash.clone(),
                     timestamp: std::time::SystemTime::now()
@@ -605,8 +611,14 @@ key signs spends. Re-run with --write to store as files."
                         reward,
                         st.tip_height + 1,
                     )],
+                    utxo_root: String::new(),
+
                     nonce: 0,
                 };
+                let mut cloned = st.clone();
+                cloned.difficulty = 0;
+                let _ = cloned.apply_block(&blk, reward);
+                blk.utxo_root = cloned.utxo_root();
                 let mined =
                     chain::mine_block(blk, st.difficulty, 200_000_000).expect("mining budget");
                 st.apply_block(&mined, reward).expect("valid block");

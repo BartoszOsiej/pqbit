@@ -203,6 +203,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: 1_700_000_000 + seed + h,
                 transactions: vec![coinbase(pk.to_vec(), reward, h)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let blk = mine_block(blk, D, 1_000_000).expect("mine");
@@ -354,6 +356,8 @@ mod tests {
             prev_hash: st.tip_hash.clone(),
             timestamp: 1_700_000_003,
             transactions: vec![coinbase(pk, 50, 3), spend],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let blk3 = mine_block(blk3, D, 1_000_000).unwrap();

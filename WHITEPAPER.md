@@ -10,7 +10,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > are explicitly undecided. The PoW function is settled on SHA-256d, the target
 > block interval on 5 minutes, the weight budget constants are final, and
 > SLH-DSA verification cost is measured (§4). Everything below is verifiable by
-> running `cargo test --release` (98/98 tests) and inspecting the code.
+> running `cargo test --release` (99/99 tests) and inspecting the code.
 
 ---
 
@@ -472,8 +472,10 @@ None of these are finalized.
 
 ## 9. Open problems
 
-1. **State commitments:** UTXO commitments / accumulator design to let light
-   clients verify state without downloading full history.
+1. **State commitments (partial):** every block now carries a SHA-256 UTXO
+   root in its header (enforced on `apply_block`); miners compute the
+   post-state root before PoW. SPV proofs / accumulator design for light
+   clients are still open.
 2. **Formal review:** the core is MIT-licensed and test-covered but has **not**
    been independently audited. Do not run it with real value.
 

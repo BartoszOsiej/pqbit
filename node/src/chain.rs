@@ -22,6 +22,9 @@ pub struct Block {
     pub transactions: Vec<Transaction>,
     /// PoW nonce.
     pub nonce: u64,
+    /// Commitment to the UTXO set resulting from applying this block (hex).
+    /// Empty on legacy/test blocks; enforced when non-empty.
+    pub utxo_root: String,
 }
 
 impl Block {
@@ -32,6 +35,7 @@ impl Block {
         buf.extend_from_slice(self.prev_hash.as_bytes());
         buf.extend_from_slice(&self.timestamp.to_le_bytes());
         buf.extend_from_slice(&self.nonce.to_le_bytes());
+        buf.extend_from_slice(self.utxo_root.as_bytes());
         for tx in &self.transactions {
             // Commit the full transaction including signature bytes; using
             // `sighash()` alone left 2,420 B (ML-DSA) / 7,856 B (SLH-DSA)
@@ -188,6 +192,7 @@ pub enum NodeError {
     TooHeavy,
     BadCoinbase,
     BadTimestamp,
+    BadStateCommitment,
 }
 
 impl std::fmt::Display for NodeError {
@@ -207,11 +212,38 @@ impl std::fmt::Display for NodeError {
             NodeError::BadTimestamp => {
                 "block timestamp outside future skew / median-time-past bounds"
             }
+            NodeError::BadStateCommitment => {
+                "block UTXO commitment does not match the resulting UTXO set"
+            }
         };
         f.write_str(s)
     }
 }
 impl std::error::Error for NodeError {}
+
+/// Deterministic commitment to a UTXO set: SHA-256 over sorted
+/// (txid, vout, value, pubkey) entries followed by total supply.
+fn utxo_root_of(utxos: &HashMap<UtxoKey, UtxoVal>, supply: u64) -> String {
+    let mut entries: Vec<(&str, u32, u64, &[u8])> = utxos
+        .iter()
+        .map(|((txid, vout), (value, pk))| (txid.as_str(), *vout, *value, pk.as_slice()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
+    let mut h = Sha256::new();
+    for (txid, vout, value, pk) in entries {
+        if let Ok(bytes) = hex::decode(txid) {
+            h.update(&bytes);
+        } else {
+            h.update(txid.as_bytes());
+        }
+        h.update(vout.to_le_bytes());
+        h.update(value.to_le_bytes());
+        h.update((pk.len() as u32).to_le_bytes());
+        h.update(pk);
+    }
+    h.update(supply.to_le_bytes());
+    hex::encode(h.finalize())
+}
 
 /// key: (txid_hex, vout) -> value + pubkey
 pub type UtxoKey = (String, u32);
@@ -381,6 +413,25 @@ impl ChainState {
             .total_supply
             .checked_add(minted)
             .ok_or(NodeError::Overspend)?;
+        // State commitment: a non-empty root must match the UTXO set that
+        // results from applying this block. Empty roots are allowed for legacy
+        // and test blocks; every mined block carries a real root.
+        if !block.utxo_root.is_empty() {
+            let mut new_utxos = self.utxos.clone();
+            for (k, v) in &delta {
+                match v {
+                    Some(val) => {
+                        new_utxos.insert(k.clone(), val.clone());
+                    }
+                    None => {
+                        new_utxos.remove(k);
+                    }
+                }
+            }
+            if block.utxo_root != utxo_root_of(&new_utxos, new_supply) {
+                return Err(NodeError::BadStateCommitment);
+            }
+        }
         // 4. build the reversible delta before touching committed state
         let mut rec = UndoEntry {
             block_hash: block.hash(),
@@ -455,6 +506,12 @@ impl ChainState {
             self.difficulty
         };
         next.clamp(MIN_DIFFICULTY, MAX_DIFFICULTY)
+    }
+
+    /// Deterministic commitment to the current UTXO set (SHA-256 of sorted
+    /// entries plus total supply). Used as the block's state root.
+    pub fn utxo_root(&self) -> String {
+        utxo_root_of(&self.utxos, self.total_supply)
     }
 
     /// Canonical block hash at `height` (height 1 = first undo record).
@@ -686,13 +743,18 @@ mod tests {
     const D: u32 = 8; // testnet-toy difficulty: 8 leading zero bits
 
     fn mine_next(state: &ChainState, miner_pk: Vec<u8>, reward: u64) -> Block {
-        let b = Block {
+        let mut b = Block {
             height: state.tip_height + 1,
             prev_hash: state.tip_hash.clone(),
             timestamp: 1_700_000_000 + state.tip_height,
             transactions: vec![coinbase(miner_pk, reward, state.tip_height + 1)],
+            utxo_root: String::new(),
             nonce: 0,
         };
+        let mut cloned = state.clone();
+        cloned.difficulty = 0;
+        let _ = cloned.apply_block(&b, reward);
+        b.utxo_root = cloned.utxo_root();
         mine_block(b, state.difficulty, 10_000_000).expect("mine within budget")
     }
 
@@ -704,6 +766,8 @@ mod tests {
             prev_hash: String::new(),
             timestamp: 1_700_000_000,
             transactions: vec![],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let mined = mine_block(empty, D, 10_000_000).expect("empty block mines");
@@ -711,6 +775,19 @@ mod tests {
         assert_eq!(st.tip_height, 0);
         assert_eq!(st.total_supply, 0);
         assert!(st.utxos.is_empty());
+    }
+
+    #[test]
+    fn state_commitment_is_checked_on_apply() {
+        let mut st = ChainState::new(0);
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let blk = mine_next(&st, kp.public_key.bytes.clone(), 50);
+        let mut tampered = blk.clone();
+        tampered.utxo_root = "0".repeat(64);
+        assert_eq!(
+            st.apply_block(&tampered, 50),
+            Err(NodeError::BadStateCommitment)
+        );
     }
 
     #[test]
@@ -732,6 +809,8 @@ mod tests {
             prev_hash: String::new(),
             timestamp: 1_700_000_000,
             transactions: vec![coinbase(kp.public_key.bytes.clone(), 50, 1)],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         // A nonce that passes a single SHA-256 but fails the double hash must
@@ -766,6 +845,8 @@ mod tests {
                 // 1-minute blocks: 5x faster than the 5-minute target.
                 timestamp: 1_700_000_000 + h * 60,
                 transactions: vec![coinbase(kp.public_key.bytes.clone(), 50, h)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = mine_block(blk, st.difficulty, 10_000_000).expect("mine");
@@ -786,6 +867,8 @@ mod tests {
                 50,
                 RETARGET_INTERVAL + 1,
             )],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let mut stale = None;
@@ -818,6 +901,8 @@ mod tests {
                 // 15-minute blocks: 3x slower than the 5-minute target.
                 timestamp: 1_700_000_000 + h * 900,
                 transactions: vec![coinbase(kp.public_key.bytes.clone(), 50, h)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = mine_block(blk, st.difficulty, 10_000_000).expect("mine");
@@ -839,6 +924,8 @@ mod tests {
             prev_hash: String::new(),
             timestamp: 0,
             transactions: vec![coinbase(kp.public_key.bytes.clone(), 50, 1)],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         // find a nonce that does NOT meet target (easy at D=8: most don't)
@@ -897,6 +984,8 @@ mod tests {
                 coinbase(a.public_key.bytes.clone(), 50, st.tip_height + 1),
                 spend,
             ],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let blk = mine_block(blk, D, 10_000_000).unwrap();
@@ -940,6 +1029,8 @@ mod tests {
                 coinbase(a.public_key.bytes.clone(), 50, st.tip_height + 1),
                 spend,
             ],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let blk = mine_block(blk, D, 10_000_000).unwrap();
@@ -990,6 +1081,8 @@ mod tests {
                 coinbase(a.public_key.bytes.clone(), 50, st.tip_height + 1),
                 s1,
             ],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let blk1 = mine_block(blk1, D, 10_000_000).unwrap();
@@ -1005,6 +1098,8 @@ mod tests {
                 coinbase(a.public_key.bytes.clone(), 50, st.tip_height + 1),
                 s2,
             ],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let blk2 = mine_block(blk2, D, 10_000_000).unwrap();
@@ -1141,6 +1236,8 @@ mod tests {
             prev_hash: st.tip_hash.clone(),
             timestamp: 1_700_000_100,
             transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 2), spend, bad],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let blk2 = mine_block(blk2, D, 10_000_000).unwrap();
@@ -1243,6 +1340,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: 1_700_000_000 + seed + h,
                 transactions: vec![coinbase(pk.to_vec(), reward, h)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let blk = mine_block(blk, st.difficulty, 1_000_000).expect("mine");
@@ -1291,6 +1390,8 @@ mod tests {
             prev_hash: st.tip_hash.clone(),
             timestamp: 1_700_000_004,
             transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 4), spend.clone()],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let blk4 = mine_block(blk4, 4, 1_000_000).unwrap();
@@ -1324,6 +1425,8 @@ mod tests {
                 prev_hash: st_b.tip_hash.clone(),
                 timestamp: 1_700_100_000 + h,
                 transactions: vec![coinbase(pk.clone(), 50, h)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let blk = mine_block(blk, 4, 1_000_000).expect("mine");
@@ -1377,6 +1480,8 @@ mod tests {
                 // (deterministic MTP future bound forbids multi-hour jumps).
                 timestamp: 1_700_000_000 + h + 1,
                 transactions: vec![coinbase(pk.clone(), 50, h)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let blk = mine_block(blk, st_b.difficulty, 1_000_000).expect("mine");
@@ -1427,6 +1532,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: 1_700_000_000,
                 transactions: vec![coinbase(slh.public_key.bytes.clone(), 50, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1468,6 +1575,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: 1_700_000_001,
                 transactions: vec![coinbase(ml.public_key.bytes.clone(), 50, 2), spend.clone()],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1497,6 +1606,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: 1_700_000_000,
                 transactions: vec![coinbase(ml.public_key.bytes.clone(), 50, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1534,6 +1645,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: 1_700_000_000,
                 transactions: vec![coinbase(slh.public_key.bytes.clone(), 50, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1673,6 +1786,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: 1_700_000_000,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1706,6 +1821,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: 1_700_000_001,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 60, 2), spend.clone()],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1726,6 +1843,8 @@ mod tests {
                 prev_hash: st2.tip_hash.clone(),
                 timestamp: 1_700_000_001,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 61, 2), spend],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1754,6 +1873,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: 1_700_000_000,
                 transactions: vec![cb],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1778,6 +1899,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: 1_700_000_000,
                 transactions: vec![cb.clone()],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1793,6 +1916,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: 1_700_000_001,
                 transactions: vec![cb],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1820,6 +1945,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: now + MAX_FUTURE_SKEW_SECS + 10,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1837,6 +1964,8 @@ mod tests {
                     prev_hash: st.tip_hash.clone(),
                     timestamp: now - 3600 + h * 60,
                     transactions: vec![coinbase(a.public_key.bytes.clone(), 50, h)],
+                    utxo_root: String::new(),
+
                     nonce: 0,
                 },
                 D,
@@ -1852,6 +1981,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: now - 3600,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 50, st.tip_height + 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1866,6 +1997,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: now - 3600 + (MTP_WINDOW as u64 + 1) * 60,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 50, st.tip_height + 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1893,6 +2026,8 @@ mod tests {
                     prev_hash: st.tip_hash.clone(),
                     timestamp: now - 3600 + h * 60,
                     transactions: vec![coinbase(a.public_key.bytes.clone(), 50, h)],
+                    utxo_root: String::new(),
+
                     nonce: 0,
                 },
                 D,
@@ -1913,6 +2048,8 @@ mod tests {
                 prev_hash: prev.clone(),
                 timestamp: mtp + MAX_FUTURE_SKEW_SECS + 10,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 50, height)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1926,6 +2063,8 @@ mod tests {
                 prev_hash: prev,
                 timestamp: mtp + MAX_FUTURE_SKEW_SECS,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 50, height)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1947,6 +2086,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: 1_700_000_000,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -1975,6 +2116,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: 1_700_000_001,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 55, 2), spend.clone()],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -2016,6 +2159,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: 1_700_000_000,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -2057,6 +2202,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: 1_700_000_001,
                 transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 2), tx],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,

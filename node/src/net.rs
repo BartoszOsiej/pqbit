@@ -36,7 +36,7 @@ use std::time::Duration;
 /// Protocol magic: "PQBT".
 pub const MAGIC: u32 = 0x5051_4254;
 /// Wire protocol version (bump on breaking change).
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Hard cap for a single framed message (4 MiB; a full PQ block is far below).
 pub const MAX_MSG: usize = 4 * 1024 * 1024;
 /// Minimum encoded size of one element on the wire. Untrusted counts are
@@ -249,6 +249,7 @@ pub fn encode_block(b: &Block) -> Vec<u8> {
     push_u64(&mut o, b.timestamp);
     push_u64(&mut o, b.nonce);
     push_bytes(&mut o, b.prev_hash.as_bytes());
+    push_bytes(&mut o, b.utxo_root.as_bytes());
     push_u32(&mut o, b.transactions.len() as u32);
     for tx in &b.transactions {
         push_u32(&mut o, tx.version);
@@ -277,6 +278,7 @@ fn read_block(r: &mut Reader<'_>) -> Result<Block, NetError> {
     let timestamp = r.u64()?;
     let nonce = r.u64()?;
     let prev_hash = String::from_utf8(r.bytes()?).map_err(|_| NetError::Truncated)?;
+    let utxo_root = String::from_utf8(r.bytes()?).map_err(|_| NetError::Truncated)?;
     let ntx = r.u32()? as usize;
     if ntx > r.remaining() / MIN_TX_BYTES {
         return Err(NetError::Truncated);
@@ -324,6 +326,7 @@ fn read_block(r: &mut Reader<'_>) -> Result<Block, NetError> {
         timestamp,
         transactions,
         nonce,
+        utxo_root,
     })
 }
 
@@ -1419,18 +1422,36 @@ pub fn mine_one(state: &NodeState, max_nonce: u64) -> Result<Block, NetError> {
     // a SHORT lock — the PoW loop itself runs lock-free so network handling is
     // never starved by mining. Difficulty comes from the chain state so a
     // retarget at RETARGET_INTERVAL takes effect on the next block.
-    let (tip_height, tip_hash, difficulty, txs) = {
+    let (tip_height, tip_hash, difficulty, txs, utxo_root) = {
         let chain = state.chain.lock().expect("chain poisoned");
         let txs = state.pool.lock().expect("pool poisoned").block_package(
             &chain,
             &state.miner_key,
             state.reward,
         );
+        let blk = Block {
+            height: chain.tip_height + 1,
+            prev_hash: chain.tip_hash.clone(),
+            timestamp: now_unix(),
+            transactions: txs.clone(),
+            utxo_root: String::new(),
+            nonce: 0,
+        };
+        // Compute the post-state commitment without PoW: clone the chain,
+        // relax difficulty, and apply the candidate block.
+        let mut cloned = chain.clone();
+        cloned.difficulty = 0;
+        let root = if cloned.apply_block(&blk, state.reward).is_ok() {
+            cloned.utxo_root()
+        } else {
+            String::new()
+        };
         (
             chain.tip_height,
             chain.tip_hash.clone(),
             chain.difficulty,
             txs,
+            root,
         )
     };
     let blk = Block {
@@ -1438,6 +1459,7 @@ pub fn mine_one(state: &NodeState, max_nonce: u64) -> Result<Block, NetError> {
         prev_hash: tip_hash,
         timestamp: now_unix(),
         transactions: txs,
+        utxo_root,
         nonce: 0,
     };
     let mined = mine_block(blk, difficulty, max_nonce).ok_or(NetError::Io(
@@ -1586,6 +1608,8 @@ mod tests {
                 }],
                 locktime: 0,
             }],
+            utxo_root: String::new(),
+
             nonce: height * 7,
         }
     }
@@ -1606,6 +1630,8 @@ mod tests {
                     REWARD,
                     st.tip_height + 1,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, st.difficulty, 2_000_000).expect("mine");
@@ -1723,6 +1749,8 @@ mod tests {
                     prev_hash: prev,
                     timestamp: 1_700_000_000 + h,
                     transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, h)],
+                    utxo_root: String::new(),
+
                     nonce: 0,
                 },
                 D,
@@ -1787,6 +1815,8 @@ mod tests {
                     prev_hash: st.tip_hash.clone(),
                     timestamp: 1_700_000_000 + h,
                     transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, h)],
+                    utxo_root: String::new(),
+
                     nonce: 0,
                 },
                 D,
@@ -1883,6 +1913,8 @@ mod tests {
                 prev_hash: "deadbeef".to_string(),
                 timestamp: 1_700_000_000,
                 transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1_000_000)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -2292,6 +2324,8 @@ mod tests {
                     REWARD,
                     1,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -2367,6 +2401,8 @@ mod tests {
                     REWARD,
                     1,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -2434,6 +2470,8 @@ mod tests {
                     REWARD,
                     1,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -2453,6 +2491,8 @@ mod tests {
                     REWARD,
                     2,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -2476,6 +2516,8 @@ mod tests {
                     REWARD,
                     2,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -2492,6 +2534,8 @@ mod tests {
                     REWARD,
                     3,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -2544,6 +2588,8 @@ mod tests {
                     REWARD,
                     1,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -2569,6 +2615,8 @@ mod tests {
                 prev_hash: "deadbeef".into(),
                 timestamp: 1_700_000_000 + ts as u64,
                 transactions: vec![],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -2594,6 +2642,8 @@ mod tests {
                 prev_hash: prev,
                 timestamp: ts,
                 transactions: txs,
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             crate::chain::mine_block(blk, D, 2_000_000).expect("mine")
@@ -2698,6 +2748,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: 1_700_000_000,
                 transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -2761,6 +2813,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: now,
                 transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -2795,6 +2849,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: now,
                 transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,
@@ -2863,6 +2919,8 @@ mod tests {
                 prev_hash: String::new(),
                 timestamp: now,
                 transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             },
             D,

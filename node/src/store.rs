@@ -237,6 +237,8 @@ mod tests {
                 prev_hash: st.tip_hash.clone(),
                 timestamp: 1_700_000_000 + seed + h,
                 transactions: vec![coinbase(pk.clone(), 50, h)],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let b = mine_block(b, D, 1_000_000).unwrap();

@@ -825,6 +825,8 @@ mod tests {
                 REWARD,
                 st.tip_height + 1,
             )],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -969,6 +971,8 @@ mod tests {
                 crate::chain::coinbase(kp.public_key.bytes.clone(), REWARD, st.tip_height + 1),
                 tx.clone(),
             ],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -1019,6 +1023,8 @@ mod tests {
                     REWARD,
                     h,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).unwrap();
@@ -1046,6 +1052,8 @@ mod tests {
             prev_hash: st.tip_hash.clone(),
             timestamp: 1_700_000_100,
             transactions: body,
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         assert!(block_weight(&blk) <= crate::chain::MAX_BLOCK_WEIGHT);
@@ -1089,6 +1097,8 @@ mod tests {
             prev_hash: st.tip_hash.clone(),
             timestamp: 1_700_000_100,
             transactions: body,
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -1141,6 +1151,8 @@ mod tests {
             prev_hash: st.tip_hash.clone(),
             timestamp: 1_700_000_100,
             transactions: body,
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -1243,6 +1255,8 @@ mod tests {
                 crate::chain::coinbase(kp.public_key.bytes.clone(), REWARD, 2),
                 winner.clone(),
             ],
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
@@ -1480,6 +1494,8 @@ mod tests {
                     REWARD,
                     h,
                 )],
+                utxo_root: String::new(),
+
                 nonce: 0,
             };
             let mined = crate::chain::mine_block(blk, D, 2_000_000).unwrap();
@@ -1515,6 +1531,8 @@ mod tests {
             prev_hash: st.tip_hash.clone(),
             timestamp: 1_700_001_000,
             transactions: body,
+            utxo_root: String::new(),
+
             nonce: 0,
         };
         assert!(block_weight(&blk) <= crate::chain::MAX_BLOCK_WEIGHT);
