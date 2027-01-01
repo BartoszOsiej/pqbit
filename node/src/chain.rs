@@ -6,7 +6,7 @@
 
 use pqbit_core::{algo_for_pubkey, verify_pq, Transaction, TxIn, TxOut};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A block in the pqbit testnet chain.
 #[derive(Debug, Clone)]
@@ -258,9 +258,15 @@ impl ChainState {
         let mut fees = 0u64;
         for (idx, tx) in block.transactions.iter().enumerate() {
             if idx == 0 {
-                // coinbase: no inputs to verify; its value is capped at
-                // reward + fees of the spends in this block (checked below).
-                let out = tx.outputs.first().ok_or(NodeError::Overspend)?;
+                // coinbase: no inputs to verify; exactly one PQ output whose
+                // value is capped at reward + fees of the spends in this block
+                // (checked below). Rejecting extra outputs is consensus-
+                // critical: any additional output would mint UTXOs outside
+                // `minted` / `total_supply`.
+                if tx.outputs.len() != 1 {
+                    return Err(NodeError::Overspend);
+                }
+                let out = &tx.outputs[0];
                 if algo_for_pubkey(&out.pubkey).is_none() {
                     return Err(NodeError::BadPubKey);
                 }
@@ -473,10 +479,21 @@ fn validate_tx_io(
     if tx_weight(tx) > MAX_TX_WEIGHT {
         return Err(NodeError::TooHeavy);
     }
+    if tx.inputs.is_empty() || tx.outputs.is_empty() {
+        return Err(NodeError::Overspend);
+    }
     let sighash = tx.sighash();
+    let mut seen_inputs: HashSet<UtxoKey> = HashSet::with_capacity(tx.inputs.len());
     let mut input_sum = 0u64;
     for txin in &tx.inputs {
         let key = (hex::encode(txin.prev_txid), txin.vout);
+        // A single tx repeating the same prevout would count that UTXO's value
+        // multiple times in `input_sum` when validated against the committed
+        // set (mempool path), while the in-block delta path rejects it. Reject
+        // duplicates up front so both paths agree and cannot mint.
+        if !seen_inputs.insert(key.clone()) {
+            return Err(NodeError::DoubleSpend);
+        }
         let (value, pubkey) = lookup(&key).ok_or(NodeError::UnknownUtxo)?;
         // The committed output key's length IS the output type (day-one dual
         // PQ outputs): 1312 B = ML-DSA-44, 32 B = SLH-DSA-SHA2-128s. Bind the
@@ -1417,5 +1434,96 @@ mod tests {
         assert_eq!(st2.apply_block(&greedy, 50), Err(NodeError::Overspend));
         assert_eq!(st2.tip_height, 1);
         assert_eq!(st2.total_supply, 50);
+    }
+
+    #[test]
+    fn coinbase_extra_outputs_cannot_mint_unaccounted_supply() {
+        use pqbit_core::TxOut;
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        let mut cb = coinbase(a.public_key.bytes.clone(), 50, 1);
+        cb.outputs.push(TxOut {
+            value: 50,
+            pubkey: b.public_key.bytes.clone(),
+        });
+        let blk = mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![cb],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(st.apply_block(&blk, 50), Err(NodeError::Overspend));
+        assert_eq!(st.utxos.len(), 0);
+        assert_eq!(st.total_supply, 0);
+    }
+
+    #[test]
+    fn duplicate_inputs_inside_one_tx_are_rejected() {
+        use pqbit_core::{sign_pq, TxIn};
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        let cb = mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&cb, 50).unwrap();
+
+        let prev = cb.transactions[0].sighash();
+        let mut tx = Transaction {
+            version: 1,
+            inputs: vec![
+                TxIn {
+                    prev_txid: prev,
+                    vout: 0,
+                    signature: vec![],
+                },
+                TxIn {
+                    prev_txid: prev,
+                    vout: 0,
+                    signature: vec![],
+                },
+            ],
+            outputs: vec![TxOut {
+                value: 90,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        let sig = sign_pq(SigAlgo::MlDsa44, &a.secret_key.bytes, &tx.sighash()).unwrap();
+        tx.inputs[0].signature = sig.clone();
+        tx.inputs[1].signature = sig;
+        // Mempool path (committed UTXO lookup) and in-block delta path must
+        // both reject it as DoubleSpend — neither may count 50 + 50 = 100.
+        assert_eq!(st.validate_spend(&tx), Err(NodeError::DoubleSpend));
+        let blk = mine_block(
+            Block {
+                height: 2,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: 1_700_000_001,
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 2), tx],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(st.apply_block(&blk, 50), Err(NodeError::DoubleSpend));
+        assert_eq!(st.total_supply, 50);
     }
 }

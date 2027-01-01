@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (65/65 tests) and inspecting the code.
+> running `cargo test --release` (67/67 tests) and inspecting the code.
 
 ---
 
@@ -32,7 +32,7 @@ ML-DSA-44 signature is 2,420 B versus 64 B for Schnorr — and the whole node is
 an exercise in paying that cost honestly rather than hiding it behind marketing.
 
 This document describes the engineering actually implemented in the testnet
-node, including five real bugs found and fixed during development, the
+node, including seven real bugs found and fixed during development, the
 cryptographic and wire format decisions, and the limits of the current design.
 
 ## 2. Cryptographic primitives
@@ -119,10 +119,13 @@ long chains across multiple `GETBLOCKS`/`BLOCKS` rounds.
    gauge; the production PoW algorithm is **undecided** (§9).
 3. **Weight budget (draft):** 1 WU = 1 encoded wire byte, no witness discount.
    `MAX_TX_WEIGHT = 64_000`, `MAX_BLOCK_WEIGHT = 1_000_000`.
-4. **Coinbase:** first transaction only; output commits a valid PQ key; value
-   `minted <= subsidy + sum(block fees)`. Coinbase height is committed in
-   `prev_txid[0..8]` (LE) so coinbase txids do not collide across blocks.
-5. **Spends:** each prevout must exist and be unspent; algorithm derived from
+4. **Coinbase:** first transaction only; **exactly one** output committing a
+   valid PQ key; value `minted <= subsidy + sum(block fees)`. Extra coinbase
+   outputs are rejected, otherwise they would mint UTXOs outside `minted` and
+   `total_supply`. Coinbase height is committed in `prev_txid[0..8]` (LE) so
+   coinbase txids do not collide across blocks.
+5. **Spends:** inputs and outputs non-empty; no prevout may repeat within one
+   transaction; each prevout must exist and be unspent; algorithm derived from
    prevout key; exact signature length; `verify_pq` must return true; all value
    sums use checked `u64`; `output_sum <= input_sum`; output keys must be valid
    PQ keys.
@@ -238,7 +241,7 @@ Live proof: a node mined 16 blocks including one 7-sat fee spend; final supply
 was 807 pq-sats = 800 subsidy + 7 fee, and boot replay from `chain.bin`
 reproduced the identical tip and supply.
 
-## 7. Five real bugs found during development
+## 7. Seven real bugs found during development
 
 1. **Coinbase txid collision.** Height was stored in `prev_txid` but the
    signature field was empty and not committed in the sighash preimage; every
@@ -261,6 +264,18 @@ reproduced the identical tip and supply.
    sync on long PQ chains (§3.1); reorg v1 swept stashed siblings' txs into the
    mempool and hashed the whole store per ancestor step (§5.2). Fixed by
    bounded pagination and the hash-indexed store + undo log.
+6. **Coinbase extra-output inflation.** `apply_block` checked only
+   `coinbase.outputs[0]` against the subsidy + fees cap while committing *every*
+   coinbase output to the UTXO set. A malicious miner could append a second
+   coinbase output of arbitrary value and mint unaccounted coins outside
+   `total_supply`. Fixed by requiring `coinbase.outputs.len() == 1`.
+7. **Duplicate prevout within one transaction.** `validate_tx_io` used a
+   stateless lookup closure, so the mempool path could read the same prevout
+   twice in a single transaction and sum its value twice into `input_sum`
+   (minting via a too-large output), while the in-block delta path rejected it
+   with a different error. Fixed by a per-transaction `HashSet<UtxoKey>` of
+   seen inputs plus non-empty input/output requirements, so both paths agree
+   and return `DoubleSpend`.
 
 ## 8. Fair-launch constitution
 
