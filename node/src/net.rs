@@ -629,6 +629,9 @@ pub struct NodeState {
     pub rate: Arc<Mutex<RateLimiter>>,
     /// Optional crash-safe on-disk canonical block log (`serve --chain-file`).
     pub chain_log: Arc<Mutex<Option<BlockLog>>>,
+    /// Serializes block ingestion across P2P connection threads so chain,
+    /// store, and durable log always advance in the same order.
+    pub ingest: Arc<Mutex<()>>,
 }
 
 impl NodeState {
@@ -675,6 +678,12 @@ impl NodeState {
     /// siblings, burning ML-DSA verification CPU). Competing forks stay in the
     /// hash-indexed store instead of being wiped.
     pub fn apply_incoming(&self, incoming: &Block) -> Result<(), NetError> {
+        // Multiple P2P connection threads ingest concurrently. Without one
+        // ingestion lock, thread A could commit a block to `chain`, thread B
+        // could commit its child to `chain`/`store`/durable log first, and A's
+        // later log append would write the parent *after* the child — breaking
+        // boot replay. Serialize all chain/store/log transitions together.
+        let _ingest = self.ingest.lock().expect("ingest poisoned");
         let (tip_height, tip_hash, difficulty) = {
             let chain = self.chain.lock().expect("chain poisoned");
             (chain.tip_height, chain.tip_hash.clone(), chain.difficulty)
@@ -693,7 +702,16 @@ impl NodeState {
             return Ok(());
         }
         if incoming.prev_hash == tip_hash {
-            // clean extension
+            // clean extension: record the store state so a durable-log failure
+            // can roll back memory to exactly the pre-block state (no silent
+            // divergence between RAM and chain.bin).
+            let (store_len_before, old_hashes) = {
+                let store = self.blocks.lock().expect("store poisoned");
+                (
+                    store.len(),
+                    store.canonical_hashes(&tip_hash).unwrap_or_default(),
+                )
+            };
             {
                 let mut chain = self.chain.lock().expect("chain poisoned");
                 chain
@@ -704,7 +722,13 @@ impl NodeState {
                 .lock()
                 .expect("store poisoned")
                 .push_canonical(incoming.clone());
-            self.append_log_block(incoming)?;
+            if let Err(e) = self.append_log_block(incoming) {
+                let _ = self.chain.lock().expect("chain poisoned").roll_back_one();
+                let mut store = self.blocks.lock().expect("store poisoned");
+                store.truncate_to_len(store_len_before);
+                store.set_canonical(&old_hashes);
+                return Err(e);
+            }
             return Ok(());
         }
         // Taller but not chaining on our tip → possible reorg. The incoming
@@ -726,13 +750,18 @@ impl NodeState {
         };
         // Current canonical chain (genesis-side first), needed for exact
         // orphaned-tx extraction and atomic restore on a bad new block.
-        let old_branch = {
+        let (old_branch, store_len_before, old_hashes) = {
             let store = self.blocks.lock().expect("store poisoned");
             let Some(chain) = store.canonical_chain(&tip_hash) else {
+                drop(store);
                 self.stash_block(incoming);
                 return Ok(());
             };
-            chain
+            (
+                chain,
+                store.len(),
+                store.canonical_hashes(&tip_hash).unwrap_or_default(),
+            )
         };
         // REORG: undo log roll back to the common prefix, then apply only the
         // new suffix (our difficulty + reward, atomic on failure).
@@ -750,7 +779,22 @@ impl NodeState {
             }
             store.set_canonical(&new_hashes); // stashed forks survive the reorg
         }
-        self.rewrite_log(&ordered)?;
+        if let Err(e) = self.rewrite_log(&ordered) {
+            // Durable rewrite failed (e.g. ENOSPC): restore the old canonical
+            // tip in memory so RAM never claims blocks absent from chain.bin.
+            let common = old_branch.len().saturating_sub(disconnected);
+            {
+                let mut chain = self.chain.lock().expect("chain poisoned");
+                chain.roll_back_to(common as u64);
+                for old in &old_branch[common..] {
+                    let _ = chain.apply_block(old, self.reward);
+                }
+            }
+            let mut store = self.blocks.lock().expect("store poisoned");
+            store.truncate_to_len(store_len_before);
+            store.set_canonical(&old_hashes);
+            return Err(e);
+        }
         // Only transactions from blocks we actually disconnected return to
         // the mempool; stashed sibling blocks are NOT canonical.
         if disconnected > 0 {
@@ -1415,6 +1459,7 @@ mod tests {
             miner_key: Arc::new(vec![0xAB; 1312]),
             rate: Arc::new(Mutex::new(RateLimiter::new())),
             chain_log: Arc::new(Mutex::new(None)),
+            ingest: Arc::new(Mutex::new(())),
         }
     }
 
@@ -2247,5 +2292,96 @@ mod tests {
         assert!(n.pool.lock().unwrap().is_empty());
         assert_eq!(n.chain.lock().unwrap().total_supply, 2 * REWARD + 7);
         assert_eq!(n.best_height(), 2);
+    }
+
+    /// If durable-log I/O fails, RAM must roll back to the exact pre-block
+    /// state instead of claiming a canonical block absent from `chain.bin`.
+    #[test]
+    fn durable_log_failure_rolls_back_in_memory_chain() {
+        use crate::persist::BlockLog;
+        let dir = std::env::temp_dir().join(format!("pqbit-logfail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.bin");
+        std::fs::write(&path, b"").unwrap();
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut n = node_with(ChainState::new(D), vec![], "10.0.0.26:18444");
+        // Read-only handle: append() must fail with EBADF, simulating ENOSPC.
+        let ro = std::fs::File::open(&path).unwrap();
+        n.chain_log = Arc::new(Mutex::new(Some(BlockLog::from_file(ro, path.clone()))));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let blk = crate::chain::mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: now,
+                transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .expect("mine");
+        assert!(matches!(n.apply_incoming(&blk), Err(NetError::Io(_))));
+        assert_eq!(n.best_height(), 0);
+        assert_eq!(n.chain.lock().unwrap().undo.len(), 0);
+        assert_eq!(n.chain.lock().unwrap().total_supply, 0);
+        assert_eq!(n.blocks.lock().unwrap().len(), 0);
+        assert_eq!(n.blocks.lock().unwrap().canonical_hashes(""), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn concurrent_incoming_blocks_keep_chain_store_and_log_ordered() {
+        use crate::persist::BlockLog;
+        let dir = std::env::temp_dir().join(format!("pqbit-ingest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.bin");
+        let _ = std::fs::remove_file(&path);
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let blk = crate::chain::mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: now,
+                transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .expect("mine");
+        let mut n = node_with(ChainState::new(D), vec![], "10.0.0.27:18444");
+        n.chain_log = Arc::new(Mutex::new(Some(BlockLog::open(&path).unwrap())));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let n = n.clone();
+            let blk = blk.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                n.apply_incoming(&blk)
+            }));
+        }
+        let mut ok = 0;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(()) => ok += 1,
+                Err(NetError::BadBlock(NodeError::BadPrevHash)) => {}
+                Err(e) => panic!("unexpected concurrent ingest error: {e:?}"),
+            }
+        }
+        assert_eq!(ok, 4, "duplicate incoming block is idempotent");
+        assert_eq!(n.best_height(), 1);
+        assert_eq!(n.blocks.lock().unwrap().len(), 1);
+        assert_eq!(BlockLog::load(&path).unwrap().blocks.len(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }

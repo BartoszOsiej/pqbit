@@ -107,10 +107,13 @@ impl BlockLog {
             file.sync_all()?;
         }
         file.seek(SeekFrom::End(0))?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            file,
-        })
+        Ok(Self::from_file(file, path.to_path_buf()))
+    }
+
+    /// Wrap an already-open file handle (used by tests to inject I/O errors
+    /// without relying on OS-specific devices or exhausting disk space).
+    pub fn from_file(file: File, path: PathBuf) -> Self {
+        Self { path, file }
     }
 
     /// Read the valid prefix without modifying the file.

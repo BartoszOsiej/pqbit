@@ -169,6 +169,19 @@ impl BlockStore {
         Some(chain)
     }
 
+    /// Truncate back to `new_len` slots, rebuilding the index and dropping
+    /// canonical membership for removed blocks. Used to undo in-memory store
+    /// insertions if a durable log write fails during block ingestion.
+    pub fn truncate_to_len(&mut self, new_len: usize) {
+        if new_len >= self.blocks.len() {
+            return;
+        }
+        self.blocks.truncate(new_len);
+        self.hashes.truncate(new_len);
+        self.rebuild_index();
+        self.canonical.retain(|h| self.index.contains_key(h));
+    }
+
     /// Update canonical membership after a reorg without discarding stashed
     /// competing branches.
     pub fn set_canonical(&mut self, hashes: &[String]) {

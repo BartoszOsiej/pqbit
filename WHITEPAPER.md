@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (76/76 tests) and inspecting the code.
+> running `cargo test --release` (78/78 tests) and inspecting the code.
 
 ---
 
@@ -226,6 +226,16 @@ a crash cannot expose a half-rewritten chain.
 Live proof: a node mined 3 blocks, restarted with `--blocks 0` replaying all 3,
 mined a 4th, and a second restart repaired a 12-byte injected torn tail while
 keeping the identical tip hash and supply.
+
+`NodeState::ingest` (a shared `Arc<Mutex<()>>`) serializes block ingestion across
+P2P connection threads so `chain`, `BlockStore`, and the durable log always
+advance in the same order — without it, two threads could append a parent after
+its child to `chain.bin`, breaking boot replay. If a log append or reorg rewrite
+still fails (e.g. ENOSPC), ingestion rolls back the in-memory chain (`roll_back_one`
+or `roll_back_to` + old suffix reapply), truncates store insertions
+(`truncate_to_len`), and restores the previous canonical hash set so RAM never
+claims a block absent from disk. Both paths have regression tests, including a
+four-thread race on the same incoming block.
 
 ## 6. P2P, mempool, and fee policy
 
