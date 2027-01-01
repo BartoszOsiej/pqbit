@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (67/67 tests) and inspecting the code.
+> running `cargo test --release` (71/71 tests) and inspecting the code.
 
 ---
 
@@ -229,13 +229,22 @@ keeping the identical tip hash and supply.
   shared state is touched; tested with a live flood-rejection test.
 - **Mempool:** bounded at 4,096 txs (FIFO eviction), exact-txid and
   conflicting-prevout protection, read-only PQ signature validation before
-  admission.
+  admission. Chained spends of unconfirmed parents are admitted using
+  `ChainState::validate_spend_against` (parent outputs form a verified overlay;
+  the child's PQ signature is still checked against the exact pubkey committed
+  by its parent), with unconfirmed ancestor depth capped at 8
+  (`MAX_CHAIN_DEPTH`). `spent`, `created`, and `children` indices evict
+  descendants whenever a parent is dropped, evicted, or outspent by a mined tx,
+  and keep the pool's indices consistent.
 - **Fee policy (v1):** `Mempool::block_package` greedily picks the admissible
   transaction with the highest integer fee density
   (`fee * 1,000,000 / tx_weight`), rechecking UTXO dependencies after every pick
   so a child is only selected after its parent, capped by `MAX_BLOCK_WEIGHT`.
-  `mine_one` mines that template and sets `coinbase = subsidy + sum(fees)`.
-  No relay feerate floor, RBF, or CPFP packages yet.
+  Because each tx was PQ-verified at admission, the O(n²) selection loop uses
+  cheap hash-set dependency checks rather than re-running ML-DSA/SLH-DSA
+  verification for every candidate. `mine_one` mines that template and sets
+  `coinbase = subsidy + sum(fees)`. No relay feerate floor, RBF, or CPFP
+  package eviction yet.
 
 Live proof: a node mined 16 blocks including one 7-sat fee spend; final supply
 was 807 pq-sats = 800 subsidy + 7 fee, and boot replay from `chain.bin`
@@ -302,8 +311,9 @@ None of these are finalized.
    testnet latency and orphan-rate data with real ML-DSA/SLH-DSA verification.
 3. **SLH-DSA verification cost** (7,856 B signatures, hash-based verification)
    on constrained hardware and its effect on fee markets.
-4. **Mempool policy:** chained transactions, RBF, CPFP packages, feerate-based
-   eviction, and a minimum relay feerate.
+4. **Mempool policy:** RBF, CPFP package eviction, feerate-based eviction, and
+   a minimum relay feerate (chained transaction admission with bounded depth is
+   implemented).
 5. **State commitments:** UTXO commitments / accumulator design to let light
    clients verify state without downloading full history.
 6. **Formal review:** the core is MIT-licensed and test-covered but has **not**

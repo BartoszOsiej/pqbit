@@ -1,9 +1,11 @@
 //! pqbit-node mempool: transaction admission + relay (phase 3).
 //!
 //! Honest scope:
-//!   1. read-only PQ validation of standalone txs (chain::validate_spend),
+//!   1. read-only PQ validation of standalone and chained txs
+//!      (chain::validate_spend_against),
 //!   2. duplicate protection: exact-txid and conflicting-inputs,
-//!   3. bounded pool (MAX_POOL txs), oldest evicted (FIFO),
+//!   3. bounded pool (MAX_POOL txs), oldest evicted (FIFO) with descendant
+//!      cascade, unconfirmed chains bounded by MAX_CHAIN_DEPTH,
 //!   4. wire relay: TX / GETMEMPOOL / MEMPOOL messages on the existing
 //!      framing, reusing gossip_round's connection pattern,
 //!   5. miner integration: `serve` packs mempool spends into new blocks on top
@@ -14,18 +16,23 @@
 //!
 //! Fee policy (v1): implicit fee = input_sum - output_sum, paid to the miner
 //! through the coinbase (consensus-enforced in `chain::apply_block`); the
-//! assembler orders admissible transactions by fee per 1e6 weight units and
-//! re-checks dependencies after every pick. Deliberately NOT here yet:
+//! assembler orders admissible transactions by fee per 1e6 weight units using
+//! cached admission-time validation (no repeated PQ verification in O(n^2)),
+//! re-checking dependencies after every pick. Deliberately NOT here yet:
 //! RBF/replace-by-fee, child-pays-for-parent packages, feerate-based eviction.
 
 #![allow(dead_code)]
 
-use crate::chain::{coinbase, tx_weight, ChainState, NodeError, MAX_BLOCK_WEIGHT};
+use crate::chain::{
+    coinbase, tx_weight, ChainState, NodeError, UtxoKey, UtxoVal, MAX_BLOCK_WEIGHT,
+};
 use pqbit_core::Transaction;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Hard cap: mempool holds at most MAX_POOL transactions (FIFO eviction).
 pub const MAX_POOL: usize = 4096;
+/// Hard cap on unconfirmed ancestor depth (bounds chained-package DoS).
+pub const MAX_CHAIN_DEPTH: u8 = 8;
 
 pub struct Mempool {
     /// txid_hex → transaction, insertion-ordered via a Vec of txids.
@@ -33,8 +40,14 @@ pub struct Mempool {
     order: Vec<String>,
     /// txid_hex → fee (input_sum - output_sum) computed at admission.
     fees: HashMap<String, u64>,
+    /// txid_hex → unconfirmed ancestor depth (0 = spends only chain UTXOs).
+    depth: HashMap<String, u8>,
     /// Every prevout currently spent by a pooled tx: (txid_hex, vout) → txid_hex.
-    spent: HashMap<(String, u32), String>,
+    spent: HashMap<UtxoKey, String>,
+    /// Every output created by a pooled tx: (txid_hex, vout) → txid_hex.
+    created: HashMap<UtxoKey, String>,
+    /// parent txid_hex → direct child txids (for cascade eviction).
+    children: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -45,6 +58,8 @@ pub enum MempoolError {
     Duplicate,
     /// A pooled tx already spends one of these prevouts.
     Conflicting,
+    /// Unconfirmed ancestor chain exceeds MAX_CHAIN_DEPTH.
+    TooDeep,
     /// Pool at MAX_POOL; tx rejected (v1 has no fee-based eviction).
     Full,
 }
@@ -55,6 +70,7 @@ impl std::fmt::Display for MempoolError {
             MempoolError::Invalid(e) => write!(f, "invalid tx: {e}"),
             MempoolError::Duplicate => write!(f, "duplicate txid"),
             MempoolError::Conflicting => write!(f, "conflicts with pooled tx"),
+            MempoolError::TooDeep => write!(f, "unconfirmed chain too deep"),
             MempoolError::Full => write!(f, "mempool full"),
         }
     }
@@ -66,35 +82,94 @@ impl Mempool {
             txs: HashMap::new(),
             order: Vec::new(),
             fees: HashMap::new(),
+            depth: HashMap::new(),
             spent: HashMap::new(),
+            created: HashMap::new(),
+            children: HashMap::new(),
         }
     }
 
-    /// Validate + admit one transaction.
+    /// Validate + admit one transaction, including spends of unconfirmed
+    /// parents already in the pool. On a full pool, the oldest tx and its
+    /// descendants are evicted before admitting the new tx.
     pub fn accept(&mut self, tx: &Transaction, chain: &ChainState) -> Result<(), MempoolError> {
-        let fee = chain.validate_spend(tx).map_err(MempoolError::Invalid)?;
-
         let txid = hex::encode(tx.sighash());
         if self.txs.contains_key(&txid) {
             return Err(MempoolError::Duplicate);
         }
+        // Cheap conflict / parent / depth checks before any PQ verification.
+        let mut parents: HashSet<String> = HashSet::new();
+        let mut overlay: HashMap<UtxoKey, UtxoVal> = HashMap::new();
+        let mut depth = 0u8;
         for txin in &tx.inputs {
             let key = (hex::encode(txin.prev_txid), txin.vout);
             if self.spent.contains_key(&key) {
                 return Err(MempoolError::Conflicting);
             }
+            if chain.utxos.contains_key(&key) {
+                continue;
+            }
+            let Some(parent_id) = self.created.get(&key) else {
+                return Err(MempoolError::Invalid(NodeError::UnknownUtxo));
+            };
+            // Parent's output key must not already exist in the committed set.
+            if chain.utxos.contains_key(&key) {
+                return Err(MempoolError::Invalid(NodeError::DoubleSpend));
+            }
+            let parent = self.txs.get(parent_id).expect("parent in pool");
+            let out = parent
+                .outputs
+                .get(key.1 as usize)
+                .expect("parent output index");
+            overlay.insert(
+                key.clone(),
+                (out.value, out.pubkey.clone()),
+            );
+            if parents.insert(parent_id.clone()) {
+                depth = depth.max(
+                    self.depth
+                        .get(parent_id)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1),
+                );
+            }
         }
-        if self.txs.len() >= MAX_POOL {
-            return Err(MempoolError::Full);
+        if depth > MAX_CHAIN_DEPTH {
+            return Err(MempoolError::TooDeep);
+        }
+        // Verify every PQ signature against the prevout's committed pubkey.
+        let fee = chain
+            .validate_spend_against(tx, &overlay)
+            .map_err(MempoolError::Invalid)?;
+
+        while self.txs.len() >= MAX_POOL {
+            let oldest = self.order.first().cloned().expect("non-empty pool");
+            self.drop_tx(&oldest);
         }
 
         for txin in &tx.inputs {
             let key = (hex::encode(txin.prev_txid), txin.vout);
             self.spent.insert(key, txid.clone());
         }
+        for i in 0..tx.outputs.len() {
+            let key = (txid.clone(), i as u32);
+            if let Some(existing) = self.created.insert(key, txid.clone()) {
+                // Should be impossible: output collision was rejected by
+                // validate_spend_against or the committed UTXO check above.
+                debug_assert_eq!(existing, txid);
+            }
+        }
+        for parent_id in parents {
+            self.children
+                .entry(parent_id)
+                .or_default()
+                .push(txid.clone());
+        }
         self.order.push(txid.clone());
         self.txs.insert(txid.clone(), tx.clone());
-        self.fees.insert(txid, fee);
+        self.fees.insert(txid.clone(), fee);
+        self.depth.insert(txid, depth);
         Ok(())
     }
 
@@ -126,15 +201,129 @@ impl Mempool {
             .collect()
     }
 
+    /// Remove one tx from all indices, then cascade-drop every pooled
+    /// descendant that depended on its unconfirmed outputs.
+    fn drop_tx(&mut self, id: &str) {
+        let mut stack = vec![id.to_string()];
+        while let Some(cur) = stack.pop() {
+            if let Some(kids) = self.children.remove(&cur) {
+                stack.extend(kids);
+            }
+            if let Some(t) = self.txs.remove(&cur) {
+                for txin in &t.inputs {
+                    let key = (hex::encode(txin.prev_txid), txin.vout);
+                    if self.spent.get(&key).map(String::as_str) == Some(cur.as_str()) {
+                        self.spent.remove(&key);
+                    }
+                }
+                for i in 0..t.outputs.len() {
+                    let key = (cur.clone(), i as u32);
+                    if self.created.get(&key).map(String::as_str) == Some(cur.as_str()) {
+                        self.created.remove(&key);
+                    }
+                }
+                let txid = hex::encode(t.sighash());
+                for kids in self.children.values_mut() {
+                    kids.retain(|k| k != &txid);
+                }
+                self.order.retain(|o| o != &txid);
+            }
+            self.fees.remove(&cur);
+            self.depth.remove(&cur);
+        }
+    }
+
+    /// Remove one mined tx from the pool *without* dropping its descendants
+    /// (their prevouts are now confirmed in the chain), then cascade-drop any
+    /// pooled tx conflicting with a mined prevout.
+    pub fn remove_mined(&mut self, tx: &Transaction) {
+        let txid = hex::encode(tx.sighash());
+        // Detach from parent's child list before unlinking children.
+        for kids in self.children.values_mut() {
+            kids.retain(|k| k != &txid);
+        }
+        self.children.remove(&txid);
+        if let Some(t) = self.txs.remove(&txid) {
+            for txin in &t.inputs {
+                let key = (hex::encode(txin.prev_txid), txin.vout);
+                if self.spent.get(&key).map(String::as_str) == Some(txid.as_str()) {
+                    self.spent.remove(&key);
+                }
+            }
+            for i in 0..t.outputs.len() {
+                let key = (txid.clone(), i as u32);
+                if self.created.get(&key).map(String::as_str) == Some(txid.as_str()) {
+                    self.created.remove(&key);
+                }
+            }
+            self.order.retain(|o| o != &txid);
+        }
+        self.fees.remove(&txid);
+        self.depth.remove(&txid);
+
+        let mut to_drop: Vec<String> = Vec::new();
+        for txin in &tx.inputs {
+            let key = (hex::encode(txin.prev_txid), txin.vout);
+            if let Some(other) = self.spent.get(&key) {
+                if *other != txid {
+                    to_drop.push(other.clone());
+                }
+            }
+        }
+        for id in to_drop {
+            self.drop_tx(&id);
+        }
+        // Children of the mined tx stay in the pool; recompute depths because
+        // their unconfirmed ancestor count just dropped by one (or more).
+        self.recompute_depths();
+    }
+
+    /// Drain every pooled tx that appears in a mined block (and conflicts).
+    pub fn remove_mined_txs(&mut self, block: &crate::chain::Block) {
+        for tx in &block.transactions {
+            self.remove_mined(tx);
+        }
+    }
+
+    /// Recompute unconfirmed ancestor depths from the parent/child graph.
+    fn recompute_depths(&mut self) {
+        self.depth.clear();
+        let mut roots: Vec<String> = self
+            .txs
+            .keys()
+            .filter(|id| {
+                !self
+                    .children
+                    .values()
+                    .any(|kids| kids.iter().any(|k| k == *id))
+            })
+            .cloned()
+            .collect();
+        roots.sort();
+        let mut stack: Vec<(String, u8)> = roots.into_iter().map(|id| (id, 0)).collect();
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some((id, d)) = stack.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            self.depth.insert(id.clone(), d);
+            if let Some(kids) = self.children.get(&id) {
+                for kid in kids {
+                    stack.push((kid.clone(), d.saturating_add(1)));
+                }
+            }
+        }
+    }
+
     /// Assemble a complete block body (coinbase first, then spends) from the
     /// pool, maximizing fee density subject to `MAX_BLOCK_WEIGHT` and UTXO
     /// dependencies.
     ///
-    /// Each iteration picks the currently admissible tx with the highest
-    /// `fee * 1_000_000 / tx_weight` (integer cross-multiplication, no floats),
-    /// then applies it to a working UTXO snapshot so a child can only be picked
-    /// after its parent. The coinbase pays `reward + sum(fees)` — consensus
-    /// verifies this exact bound in `chain::apply_block`.
+    /// Each tx was PQ-verified at admission; selecting it only requires cheap
+    /// hash-set dependency checks (`spent` and `picked_outputs`), so assembly
+    /// is O(n^2) hash lookups with zero repeated signature verification.
+    /// The coinbase pays `reward + sum(fees)` — consensus verifies this exact
+    /// bound in `chain::apply_block`.
     pub fn block_package(
         &self,
         chain: &ChainState,
@@ -142,12 +331,10 @@ impl Mempool {
         reward: u64,
     ) -> Vec<Transaction> {
         let height = chain.tip_height + 1;
-        let mut work = ChainState {
-            utxos: chain.utxos.clone(),
-            ..ChainState::new(0)
-        };
         let mut remaining: Vec<&Transaction> = self.txs.values().collect();
         let mut picked: Vec<Transaction> = Vec::new();
+        let mut picked_outputs: HashSet<UtxoKey> = HashSet::new();
+        let mut spent: HashSet<UtxoKey> = HashSet::new();
         let mut fees = 0u64;
         // header (height, timestamp, nonce, prev_hash len, ntx) + 64-char hash
         let mut weight = 8 + 8 + 8 + 4 + 4 + 64;
@@ -155,29 +342,40 @@ impl Mempool {
         let budget = MAX_BLOCK_WEIGHT.saturating_sub(cb_size);
 
         loop {
-            let mut best: Option<(u128, usize, u64)> = None;
+            let mut best: Option<(u128, usize, u64, &Transaction)> = None;
             for (i, tx) in remaining.iter().enumerate() {
-                let Ok(fee) = work.validate_spend(tx) else {
+                let txid = hex::encode(tx.sighash());
+                let fee = self.fees.get(&txid).copied().unwrap_or(0);
+                let admissible = tx.inputs.iter().all(|txin| {
+                    let key = (hex::encode(txin.prev_txid), txin.vout);
+                    !spent.contains(&key)
+                        && (chain.utxos.contains_key(&key) || picked_outputs.contains(&key))
+                });
+                if !admissible {
                     continue; // parent not yet picked, or prevout already spent
-                };
+                }
                 let score = (fee as u128) * 1_000_000 / (tx_weight(tx) as u128).max(1);
                 let better = match best {
-                    Some((bs, bi, _)) => score > bs || (score == bs && i < bi),
+                    Some((bs, bi, _, _)) => score > bs || (score == bs && i < bi),
                     None => true,
                 };
                 if better {
-                    best = Some((score, i, fee));
+                    best = Some((score, i, fee, tx));
                 }
             }
-            let Some((_, idx, fee)) = best else { break };
+            let Some((_, idx, fee, _)) = best else { break };
             let tx = remaining.remove(idx);
             let next_weight = weight + tx_weight(tx);
             if next_weight > budget {
                 break;
             }
-            // Already validated against `work`; applying updates in-package
-            // prevouts for dependent children.
-            let _ = work.apply_tx_to_utxos(tx);
+            spent.extend(
+                tx.inputs
+                    .iter()
+                    .map(|txin| (hex::encode(txin.prev_txid), txin.vout)),
+            );
+            let txid = hex::encode(tx.sighash());
+            picked_outputs.extend((0..tx.outputs.len() as u32).map(|i| (txid.clone(), i)));
             weight = next_weight;
             fees = fees.saturating_add(fee);
             picked.push(tx.clone());
@@ -191,41 +389,6 @@ impl Mempool {
         ));
         body.extend(picked);
         body
-    }
-
-    /// Drop one tx (e.g. after it was mined into a block) and every pooled tx
-    /// that conflicts with it (spent the same prevouts).
-    pub fn remove_mined(&mut self, tx: &Transaction) {
-        let txid = hex::encode(tx.sighash());
-        let mut to_drop: Vec<String> = Vec::new();
-        if self.txs.contains_key(&txid) {
-            to_drop.push(txid.clone());
-        }
-        for txin in &tx.inputs {
-            let key = (hex::encode(txin.prev_txid), txin.vout);
-            if let Some(other) = self.spent.get(&key) {
-                if *other != txid {
-                    to_drop.push(other.clone());
-                }
-            }
-        }
-        for id in to_drop {
-            self.fees.remove(&id);
-            if let Some(t) = self.txs.remove(&id) {
-                for txin in &t.inputs {
-                    let key = (hex::encode(txin.prev_txid), txin.vout);
-                    self.spent.remove(&key);
-                }
-                self.order.retain(|o| o != &id);
-            }
-        }
-    }
-
-    /// Drain every pooled tx that appears in a mined block (and conflicts).
-    pub fn remove_mined_txs(&mut self, block: &crate::chain::Block) {
-        for tx in &block.transactions {
-            self.remove_mined(tx);
-        }
     }
 
     /// Wire codec: u32 count + count × tx payloads.
@@ -444,10 +607,13 @@ mod tests {
         // recompute nothing: sighash changes only via inputs, so this is the
         // same txid; make it a *different* tx instead by changing output value
         bad.outputs[0].value = 49;
+        // Cheap conflict check runs before PQ verification (anti-DoS), and the
+        // consensus validator still rejects the bad signature itself.
         assert!(matches!(
             pool.accept(&bad, &st),
-            Err(MempoolError::Invalid(NodeError::BadSignature))
+            Err(MempoolError::Conflicting)
         ));
+        assert_eq!(st.validate_spend(&bad), Err(NodeError::BadSignature));
 
         let _ = blk;
     }
@@ -662,5 +828,144 @@ mod tests {
         st.clone()
             .apply_block(&mined, REWARD)
             .expect("parent+child block valid");
+    }
+
+    #[test]
+    fn chained_admission_verifies_child_against_unconfirmed_parent() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let (mut st, _) = one_block(&kp);
+        let key = st.utxos.keys().next().unwrap().clone();
+        let parent = spend_utxo(&kp, &key, 45, to.public_key.bytes.clone()); // fee 5
+        let child = spend_utxo(
+            &to,
+            &(hex::encode(parent.sighash()), 0),
+            30,
+            kp.public_key.bytes.clone(),
+        ); // fee 15
+
+        let mut pool = Mempool::new();
+        pool.accept(&parent, &st).expect("parent admitted");
+
+        // Tampering with the child's signature must be caught at admission
+        // (PQ verification uses the parent's committed pubkey).
+        let mut forged = child.clone();
+        forged.inputs[0].signature[0] ^= 1;
+        assert!(matches!(
+            pool.accept(&forged, &st),
+            Err(MempoolError::Invalid(NodeError::BadSignature))
+        ));
+
+        pool.accept(&child, &st)
+            .expect("child admitted against unconfirmed parent");
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.fee_of(&parent), 5);
+        assert_eq!(pool.fee_of(&child), 15);
+        assert_eq!(pool.depth[&hex::encode(parent.sighash())], 0);
+        assert_eq!(pool.depth[&hex::encode(child.sighash())], 1);
+
+        let body = pool.block_package(&st, &kp.public_key.bytes, REWARD);
+        assert_eq!(body.len(), 3);
+        assert_eq!(body[0].outputs[0].value, REWARD + 20);
+        assert_eq!(body[1].sighash(), parent.sighash());
+        assert_eq!(body[2].sighash(), child.sighash());
+        let blk = crate::chain::Block {
+            height: st.tip_height + 1,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_000_100,
+            transactions: body,
+            nonce: 0,
+        };
+        let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
+        st.apply_block(&mined, REWARD)
+            .expect("chained block is consensus-valid");
+        assert_eq!(st.total_supply, 2 * REWARD + 20);
+
+        // Mining the parent keeps the child in the pool and lowers its depth.
+        pool.remove_mined(&parent);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.depth[&hex::encode(child.sighash())], 0);
+    }
+
+    #[test]
+    fn unconfirmed_chain_depth_is_bounded() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let (st, _) = one_block(&kp);
+        let mut pool = Mempool::new();
+        let mut key = st.utxos.keys().next().unwrap().clone();
+        for depth in 0..=MAX_CHAIN_DEPTH as u16 + 1 {
+            let tx = spend_utxo(&kp, &key, 49 - depth as u64, kp.public_key.bytes.clone());
+            let res = pool.accept(&tx, &st);
+            if depth == MAX_CHAIN_DEPTH as u16 + 1 {
+                assert!(matches!(res, Err(MempoolError::TooDeep)));
+            } else {
+                res.expect("within depth cap");
+            }
+            key = (hex::encode(tx.sighash()), 0);
+        }
+        assert_eq!(pool.len(), MAX_CHAIN_DEPTH as usize + 1);
+    }
+
+    #[test]
+    fn conflicting_mined_tx_cascade_evicts_children() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let (mut st, _) = one_block(&kp);
+        let key = st.utxos.keys().next().unwrap().clone();
+        let parent = spend_utxo(&kp, &key, 45, to.public_key.bytes.clone());
+        let child = spend_utxo(
+            &to,
+            &(hex::encode(parent.sighash()), 0),
+            30,
+            kp.public_key.bytes.clone(),
+        );
+        let mut pool = Mempool::new();
+        pool.accept(&parent, &st).unwrap();
+        pool.accept(&child, &st).unwrap();
+
+        // A conflicting spend of the same coinbase UTXO wins the race into a
+        // block; the pooled parent AND its child must both be evicted.
+        let winner = spend_utxo(&kp, &key, 40, kp.public_key.bytes.clone());
+        let blk = crate::chain::Block {
+            height: st.tip_height + 1,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_000_100,
+            transactions: vec![
+                crate::chain::coinbase(kp.public_key.bytes.clone(), REWARD, 2),
+                winner.clone(),
+            ],
+            nonce: 0,
+        };
+        let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
+        st.apply_block(&mined, REWARD).unwrap();
+        pool.remove_mined_txs(&mined);
+        assert!(pool.is_empty(), "parent and child both evicted");
+        assert!(pool.spent.is_empty());
+        assert!(pool.created.is_empty());
+        assert!(pool.children.is_empty());
+    }
+
+    #[test]
+    fn dropping_parent_cascades_to_descendants_and_cleans_indices() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let (st, _) = one_block(&kp);
+        let key = st.utxos.keys().next().unwrap().clone();
+        let parent = spend_utxo(&kp, &key, 45, to.public_key.bytes.clone());
+        let child = spend_utxo(
+            &to,
+            &(hex::encode(parent.sighash()), 0),
+            30,
+            kp.public_key.bytes.clone(),
+        );
+        let mut pool = Mempool::new();
+        pool.accept(&parent, &st).unwrap();
+        pool.accept(&child, &st).unwrap();
+        pool.drop_tx(&hex::encode(parent.sighash()));
+        assert!(pool.is_empty());
+        assert!(pool.spent.is_empty());
+        assert!(pool.created.is_empty());
+        assert!(pool.children.is_empty());
+        assert!(pool.order.is_empty());
     }
 }

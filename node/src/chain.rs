@@ -422,11 +422,30 @@ impl ChainState {
     /// Used by the mempool before admitting a tx; the state-changing path is
     /// `apply_spend`.
     pub fn validate_spend(&self, tx: &Transaction) -> Result<u64, NodeError> {
-        validate_tx_io(tx, |key| self.utxos.get(key).cloned())
+        self.validate_spend_against(tx, &HashMap::new())
+    }
+
+    /// Read-only validation of a transaction against committed UTXOs plus an
+    /// overlay of unconfirmed parent outputs (chained mempool admission).
+    /// Every PQ signature is verified against the exact pubkey committed by
+    /// its prevout, so a child can never forge a spend of a parent's output.
+    pub fn validate_spend_against(
+        &self,
+        tx: &Transaction,
+        overlay: &HashMap<UtxoKey, UtxoVal>,
+    ) -> Result<u64, NodeError> {
+        validate_tx_io(tx, |key| {
+            overlay
+                .get(key)
+                .cloned()
+                .or_else(|| self.utxos.get(key).cloned())
+        })
     }
 
     /// Apply one validated spend directly to `self.utxos` (no PoW/coinbase).
-    /// Used by the fee-rate block assembler to track in-package prevouts.
+    /// Helper for simulating in-package prevouts; the mempool assembler uses a
+    /// lighter key-set dependency check because it validates at admission.
+    #[allow(dead_code)]
     pub fn apply_tx_to_utxos(&mut self, tx: &Transaction) -> Result<u64, NodeError> {
         let fee = self.validate_spend(tx)?;
         for txin in &tx.inputs {
