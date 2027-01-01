@@ -221,28 +221,163 @@ impl std::fmt::Display for NodeError {
 }
 impl std::error::Error for NodeError {}
 
-/// Deterministic commitment to a UTXO set: SHA-256 over sorted
-/// (txid, vout, value, pubkey) entries followed by total supply.
-fn utxo_root_of(utxos: &HashMap<UtxoKey, UtxoVal>, supply: u64) -> String {
+/// Deterministic Merkle commitment to a UTXO set.
+///
+/// Leaves are SHA-256 of the canonical entry bytes (txid, vout, value, pubkey)
+/// for each UTXO, sorted by (txid, vout); the tree duplicates the last leaf
+/// when a level has an odd count. An empty set commits to SHA-256("").
+pub fn utxo_entry_bytes(txid: &str, vout: u32, value: u64, pk: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(32 + 4 + 8 + 4 + pk.len());
+    if let Ok(bytes) = hex::decode(txid) {
+        buf.extend_from_slice(&bytes);
+    } else {
+        buf.extend_from_slice(txid.as_bytes());
+    }
+    buf.extend_from_slice(&vout.to_le_bytes());
+    buf.extend_from_slice(&value.to_le_bytes());
+    buf.extend_from_slice(&(pk.len() as u32).to_le_bytes());
+    buf.extend_from_slice(pk);
+    buf
+}
+
+fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return Sha256::digest(b"").into();
+    }
+    let mut level: Vec<[u8; 32]> = leaves.to_vec();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut i = 0;
+        while i < level.len() {
+            let left = level[i];
+            let right = if i + 1 < level.len() {
+                level[i + 1]
+            } else {
+                level[i]
+            };
+            let mut buf = [0u8; 64];
+            buf[..32].copy_from_slice(&left);
+            buf[32..].copy_from_slice(&right);
+            next.push(Sha256::digest(buf).into());
+            i += 2;
+        }
+        level = next;
+    }
+    level[0]
+}
+
+fn utxo_root_of(utxos: &HashMap<UtxoKey, UtxoVal>, _supply: u64) -> String {
     let mut entries: Vec<(&str, u32, u64, &[u8])> = utxos
         .iter()
         .map(|((txid, vout), (value, pk))| (txid.as_str(), *vout, *value, pk.as_slice()))
         .collect();
     entries.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
-    let mut h = Sha256::new();
-    for (txid, vout, value, pk) in entries {
-        if let Ok(bytes) = hex::decode(txid) {
-            h.update(&bytes);
-        } else {
-            h.update(txid.as_bytes());
+    let leaves: Vec<[u8; 32]> = entries
+        .iter()
+        .map(|(txid, vout, value, pk)| {
+            Sha256::digest(utxo_entry_bytes(txid, *vout, *value, pk)).into()
+        })
+        .collect();
+    hex::encode(merkle_root(&leaves))
+}
+
+/// Inclusion proof for one UTXO in the current state root.
+#[derive(Debug, Clone)]
+pub struct UtxoProof {
+    pub txid: String,
+    pub vout: u32,
+    pub value: u64,
+    pub pubkey: String,
+    pub root: String,
+    /// (sibling_hash_hex, sibling_is_on_the_right)
+    pub path: Vec<(String, bool)>,
+}
+
+impl ChainState {
+    pub fn utxo_proof(&self, txid: &str, vout: u32) -> Option<UtxoProof> {
+        let mut entries: Vec<(&str, u32, u64, &[u8])> = self
+            .utxos
+            .iter()
+            .map(|((t, v), (value, pk))| (t.as_str(), *v, *value, pk.as_slice()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
+        let index = entries
+            .iter()
+            .position(|(t, v, _, _)| *t == txid && *v == vout)?;
+        let leaves: Vec<[u8; 32]> = entries
+            .iter()
+            .map(|(t, v, val, pk)| Sha256::digest(utxo_entry_bytes(t, *v, *val, pk)).into())
+            .collect();
+        let (value, pk) = self.utxos.get(&(txid.to_string(), vout)).cloned()?;
+        let mut path = Vec::new();
+        let mut level = leaves;
+        let mut idx = index;
+        while level.len() > 1 {
+            let sibling_idx = if idx % 2 == 0 { idx + 1 } else { idx - 1 };
+            let sibling_hash = if sibling_idx < level.len() {
+                level[sibling_idx]
+            } else {
+                level[idx]
+            };
+            let sibling_on_right = idx % 2 == 0;
+            path.push((hex::encode(sibling_hash), sibling_on_right));
+            // build next level
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut i = 0;
+            while i < level.len() {
+                let left = level[i];
+                let right = if i + 1 < level.len() {
+                    level[i + 1]
+                } else {
+                    level[i]
+                };
+                let mut buf = [0u8; 64];
+                buf[..32].copy_from_slice(&left);
+                buf[32..].copy_from_slice(&right);
+                next.push(Sha256::digest(buf).into());
+                i += 2;
+            }
+            level = next;
+            idx /= 2;
         }
-        h.update(vout.to_le_bytes());
-        h.update(value.to_le_bytes());
-        h.update((pk.len() as u32).to_le_bytes());
-        h.update(pk);
+        Some(UtxoProof {
+            txid: txid.to_string(),
+            vout,
+            value,
+            pubkey: hex::encode(pk),
+            root: self.utxo_root(),
+            path,
+        })
     }
-    h.update(supply.to_le_bytes());
-    hex::encode(h.finalize())
+}
+
+pub fn verify_utxo_proof(proof: &UtxoProof) -> bool {
+    let pk = match hex::decode(&proof.pubkey) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let leaf = Sha256::digest(utxo_entry_bytes(&proof.txid, proof.vout, proof.value, &pk));
+    let mut hash: [u8; 32] = leaf.into();
+    for (sib_hex, sib_right) in &proof.path {
+        let sib = match hex::decode(sib_hex) {
+            Ok(b) if b.len() == 32 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&b);
+                arr
+            }
+            _ => return false,
+        };
+        let mut buf = [0u8; 64];
+        if *sib_right {
+            buf[..32].copy_from_slice(&hash);
+            buf[32..].copy_from_slice(&sib);
+        } else {
+            buf[..32].copy_from_slice(&sib);
+            buf[32..].copy_from_slice(&hash);
+        }
+        hash = Sha256::digest(buf).into();
+    }
+    hex::encode(hash) == proof.root
 }
 
 /// key: (txid_hex, vout) -> value + pubkey
@@ -775,6 +910,23 @@ mod tests {
         assert_eq!(st.tip_height, 0);
         assert_eq!(st.total_supply, 0);
         assert!(st.utxos.is_empty());
+    }
+
+    #[test]
+    fn utxo_merkle_proof_roundtrip() {
+        let mut st = ChainState::new(0);
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b1 = mine_next(&st, kp.public_key.bytes.clone(), 50);
+        st.apply_block(&b1, 50).unwrap();
+        let b2 = mine_next(&st, kp.public_key.bytes.clone(), 50);
+        st.apply_block(&b2, 50).unwrap();
+        let (k, _) = st.utxos.iter().next().unwrap();
+        let (txid, vout) = (k.0.as_str(), k.1);
+        let proof = st.utxo_proof(txid, vout).expect("proof");
+        assert!(verify_utxo_proof(&proof));
+        let mut bad = proof.clone();
+        bad.value += 1;
+        assert!(!verify_utxo_proof(&bad));
     }
 
     #[test]

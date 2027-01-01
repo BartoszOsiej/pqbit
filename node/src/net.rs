@@ -1189,7 +1189,7 @@ fn handle_status_conn(stream: &mut TcpStream, state: &NodeState) -> std::io::Res
         }
     } else if path == "/mempool" || path == "/mempool/" {
         let pool = state.pool.lock().expect("pool poisoned");
-        let mut items: Vec<String> = pool
+        let items: Vec<String> = pool
             .txs()
             .iter()
             .map(|tx| {
@@ -1211,6 +1211,42 @@ fn handle_status_conn(stream: &mut TcpStream, state: &NodeState) -> std::io::Res
             items.join(",")
         );
         ("200 OK", body)
+    } else if let Some(rest) = path.strip_prefix("/utxo-proof/") {
+        let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+        if parts.len() == 2 {
+            let txid = parts[0].to_string();
+            if let Ok(vout) = parts[1].parse::<u32>() {
+                let chain = state.chain.lock().expect("chain poisoned");
+                if let Some(proof) = chain.utxo_proof(&txid, vout) {
+                    let verified = crate::chain::verify_utxo_proof(&proof);
+                    let path_json = proof
+                        .path
+                        .iter()
+                        .map(|(h, right)| format!("{{\"hash\":\"{}\",\"right\":{}}}", h, right))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    (
+                        "200 OK",
+                        format!(
+                            "{{\"txid\":\"{}\",\"vout\":{},\"value\":{},\"pubkey\":\"{}\",\"root\":\"{}\",\"verified\":{},\"path\":[{}]}}",
+                            proof.txid, proof.vout, proof.value, proof.pubkey, proof.root, verified, path_json
+                        ),
+                    )
+                } else {
+                    (
+                        "404 Not Found",
+                        "{\"error\":\"utxo not found\"}".to_string(),
+                    )
+                }
+            } else {
+                ("400 Bad Request", "{\"error\":\"bad vout\"}".to_string())
+            }
+        } else {
+            (
+                "400 Bad Request",
+                "{\"error\":\"use /utxo-proof/<txid>/<vout>\"}".to_string(),
+            )
+        }
     } else if let Some(id) = path.strip_prefix("/tx/") {
         let wanted = id.trim_end_matches('/').to_string();
         let pool = state.pool.lock().expect("pool poisoned");
