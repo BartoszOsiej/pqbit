@@ -13,6 +13,7 @@ mod store;
 use chain::{mine_block, Block, ChainState};
 use clap::{Parser, Subcommand};
 use pqbit_core::{algo_for_pubkey, generate_pq_keypair, SigAlgo};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 /// Selectable day-one PQ output type (FIPS 204 / FIPS 205).
@@ -91,8 +92,7 @@ enum Cmd {
     /// Generate a new PQ keypair (a wallet): prints the public key (used as
     /// the payout address in coinbase/outputs) and the secret key.
     ///
-    /// Storage is intentionally dumb v1: hex files the user keeps safe.
-    /// A real wallet (encryption, change addresses) comes with phase 4.
+    /// Use --passphrase to encrypt pqbit.sk at rest (PBKDF2-SHA256 + stream cipher).
     Wallet {
         /// Write keys to files instead of stdout (pqbit.pk / pqbit.sk)
         #[arg(long, default_value_t = false)]
@@ -100,6 +100,9 @@ enum Cmd {
         /// PQ signature scheme for the generated address
         #[arg(long, value_enum, default_value = "ml-dsa-44")]
         algo: PqAlgo,
+        /// Encrypt the secret key file with this passphrase
+        #[arg(long)]
+        passphrase: Option<String>,
     },
     /// Show balance for a payout address (public key hex) by scanning an
     /// UTXO-export file (plain text, one `value pubkey_hex` per line; written
@@ -135,6 +138,9 @@ enum Cmd {
         /// Amount to send in pq-sats (default: sweep all owned UTXOs)
         #[arg(long)]
         amount: Option<u64>,
+        /// Passphrase for an encrypted pqbit.sk file
+        #[arg(long)]
+        passphrase: Option<String>,
     },
     /// Mine a local chain and gossip with peers: `pqbit-node serve --seed 127.0.0.1:18445`
     Serve {
@@ -194,6 +200,152 @@ fn create_private_file(path: &str) -> std::io::Result<std::fs::File> {
 #[cfg(not(unix))]
 fn create_private_file(path: &str) -> std::io::Result<std::fs::File> {
     std::fs::File::create(path)
+}
+
+const WALLET_KDF_ITERS: u32 = 200_000;
+const WALLET_MAGIC: &str = "pqsk1";
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let d = Sha256::digest(key);
+        k[..32].copy_from_slice(&d);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut ih = Sha256::new();
+    ih.update(ipad);
+    ih.update(data);
+    let inner = ih.finalize();
+    let mut oh = Sha256::new();
+    oh.update(opad);
+    oh.update(inner);
+    oh.finalize().into()
+}
+
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], iters: u32) -> [u8; 32] {
+    let mut block = Vec::with_capacity(salt.len() + 4);
+    block.extend_from_slice(salt);
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &block);
+    let mut out = u;
+    let mut i = 1u32;
+    while i < iters {
+        u = hmac_sha256(password, &u);
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn keystream(key: &[u8], nonce: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut counter: u32 = 0;
+    while out.len() < len {
+        let mut h = Sha256::new();
+        h.update(key);
+        h.update(nonce);
+        h.update(counter.to_le_bytes());
+        let block = h.finalize();
+        out.extend_from_slice(&block);
+        counter = counter.saturating_add(1);
+    }
+    out.truncate(len);
+    out
+}
+
+fn xor_bytes(data: &[u8], ks: &[u8]) -> Vec<u8> {
+    data.iter().zip(ks.iter()).map(|(a, b)| a ^ b).collect()
+}
+
+fn wallet_encrypt(secret_hex: &str, password: &str) -> String {
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 16];
+    use rand::RngCore;
+    let mut rng = rand::rngs::OsRng;
+    rng.fill_bytes(&mut salt);
+    rng.fill_bytes(&mut nonce);
+    let key = pbkdf2_sha256(password.as_bytes(), &salt, WALLET_KDF_ITERS);
+    let plain = secret_hex.as_bytes();
+    let ks = keystream(&key, &nonce, plain.len());
+    let ct = xor_bytes(plain, &ks);
+    let mut mac_data = Vec::new();
+    mac_data.extend_from_slice(b"pqsk1-mac");
+    mac_data.extend_from_slice(&salt);
+    mac_data.extend_from_slice(&nonce);
+    mac_data.extend_from_slice(&ct);
+    mac_data.extend_from_slice(&WALLET_KDF_ITERS.to_le_bytes());
+    let mac = hmac_sha256(&key, &mac_data);
+    format!(
+        "{WALLET_MAGIC}${}${}${}${}${}",
+        WALLET_KDF_ITERS,
+        hex::encode(salt),
+        hex::encode(nonce),
+        hex::encode(ct),
+        hex::encode(mac)
+    )
+}
+
+fn wallet_decrypt(contents: &str, password: &str) -> Result<String, String> {
+    let parts: Vec<&str> = contents.trim().split('$').collect();
+    if parts.len() != 6 || parts[0] != WALLET_MAGIC {
+        return Err("not an encrypted pqbit key file".to_string());
+    }
+    let iters: u32 = parts[1].parse().map_err(|_| "bad kdf iters")?;
+    let salt = hex::decode(parts[2]).map_err(|_| "bad salt")?;
+    let nonce = hex::decode(parts[3]).map_err(|_| "bad nonce")?;
+    let ct = hex::decode(parts[4]).map_err(|_| "bad ciphertext")?;
+    let mac = hex::decode(parts[5]).map_err(|_| "bad mac")?;
+    let key = pbkdf2_sha256(password.as_bytes(), &salt, iters);
+    let mut mac_data = Vec::new();
+    mac_data.extend_from_slice(b"pqsk1-mac");
+    mac_data.extend_from_slice(&salt);
+    mac_data.extend_from_slice(&nonce);
+    mac_data.extend_from_slice(&ct);
+    mac_data.extend_from_slice(&iters.to_le_bytes());
+    let expected = hmac_sha256(&key, &mac_data);
+    if mac.len() != expected.len()
+        || mac
+            .iter()
+            .zip(expected.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            != 0
+    {
+        return Err("wrong password or corrupted key file".to_string());
+    }
+    let ks = keystream(&key, &nonce, ct.len());
+    let plain = xor_bytes(&ct, &ks);
+    String::from_utf8(plain).map_err(|_| "decrypted key is not utf8".to_string())
+}
+
+fn read_secret_key(path: &str, passphrase: Option<&str>) -> String {
+    let raw = std::fs::read_to_string(path)
+        .expect("read sk")
+        .trim()
+        .to_string();
+    if raw.starts_with(&format!("{WALLET_MAGIC}$")) {
+        let pw = passphrase.unwrap_or_else(|| {
+            eprintln!("ERROR: key file is encrypted; pass --passphrase");
+            std::process::exit(1);
+        });
+        match wallet_decrypt(&raw, pw) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        raw
+    }
 }
 
 #[derive(Debug)]
@@ -313,7 +465,11 @@ fn main() {
                 println!("  utxo dump : {path}");
             }
         }
-        Cmd::Wallet { write, algo } => {
+        Cmd::Wallet {
+            write,
+            algo,
+            passphrase,
+        } => {
             let sig_algo = algo.sig_algo();
             let kp = generate_pq_keypair(sig_algo).expect("keygen");
             if write {
@@ -324,8 +480,11 @@ fn main() {
                 // Secret key file is created owner-only (0600): never leave it
                 // world-readable under a default umask before the user chmods.
                 let mut sk = create_private_file("pqbit.sk").expect("create sk");
-                sk.write_all(hex::encode(&kp.secret_key.bytes).as_bytes())
-                    .expect("write sk");
+                let sk_payload = match &passphrase {
+                    Some(pw) => wallet_encrypt(&hex::encode(&kp.secret_key.bytes), pw),
+                    None => hex::encode(&kp.secret_key.bytes),
+                };
+                sk.write_all(sk_payload.as_bytes()).expect("write sk");
                 println!(
                     "wrote pqbit.pk (public / payout address) and pqbit.sk (SECRET — mode 600, keep offline)"
                 );
@@ -391,14 +550,12 @@ key signs spends. Re-run with --write to store as files."
             out,
             fee,
             amount,
+            passphrase,
         } => {
             use pqbit_core::{sign_pq, verify_pq, Transaction, TxIn, TxOut};
             use std::io::Write;
 
-            let sk_hex = std::fs::read_to_string(&sk)
-                .expect("read sk")
-                .trim()
-                .to_string();
+            let sk_hex = read_secret_key(&sk, passphrase.as_deref());
             let sk_bytes = hex::decode(&sk_hex).expect("sk hex");
             let pk_hex = std::fs::read_to_string(&pk)
                 .expect("read pk (run `wallet --write` first)")
@@ -842,6 +999,17 @@ mod tests {
         assert_eq!(sum, 40);
         assert_eq!(p.change, 8);
         assert_eq!(p.inputs.len(), 2);
+    }
+
+    #[test]
+    fn wallet_encrypt_decrypt_roundtrip() {
+        let sk = "abcd1234deadbeef";
+        let enc = wallet_encrypt(sk, "pass-1");
+        assert!(enc.starts_with("pqsk1$"));
+        let dec = wallet_decrypt(&enc, "pass-1").expect("decrypt");
+        assert_eq!(dec, sk);
+        let err = wallet_decrypt(&enc, "wrong").unwrap_err();
+        assert!(err.contains("wrong password"));
     }
 
     #[test]
