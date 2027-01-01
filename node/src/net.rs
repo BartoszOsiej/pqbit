@@ -1187,6 +1187,68 @@ fn handle_status_conn(stream: &mut TcpStream, state: &NodeState) -> std::io::Res
         } else {
             ("400 Bad Request", "{\"error\":\"bad height\"}".to_string())
         }
+    } else if path == "/mempool" || path == "/mempool/" {
+        let pool = state.pool.lock().expect("pool poisoned");
+        let mut items: Vec<String> = pool
+            .txs()
+            .iter()
+            .map(|tx| {
+                let id = hex::encode(tx.sighash());
+                let fee = pool.fee_of(tx);
+                format!(
+                    "{{\"txid\":\"{}\",\"fee\":{},\"inputs\":{},\"outputs\":{}}}",
+                    id,
+                    fee,
+                    tx.inputs.len(),
+                    tx.outputs.len()
+                )
+            })
+            .collect();
+        // txs() is already in insertion order; keep it stable.
+        let body = format!(
+            "{{\"count\":{},\"txs\":[{}]}}",
+            items.len(),
+            items.join(",")
+        );
+        ("200 OK", body)
+    } else if let Some(id) = path.strip_prefix("/tx/") {
+        let wanted = id.trim_end_matches('/').to_string();
+        let pool = state.pool.lock().expect("pool poisoned");
+        if let Some(tx) = pool.get(&wanted) {
+            let body = format!(
+                "{{\"txid\":\"{}\",\"status\":\"mempool\",\"fee\":{},\"inputs\":{},\"outputs\":{},\"bytes\":{}}}",
+                wanted,
+                pool.fee_of(tx),
+                tx.inputs.len(),
+                tx.outputs.len(),
+                crate::mempool::encode_tx(tx).len()
+            );
+            ("200 OK", body)
+        } else {
+            drop(pool);
+            let store = state.blocks.lock().expect("store poisoned");
+            let mut found: Option<(u64, String)> = None;
+            'outer: for b in store.as_slice() {
+                for tx in &b.transactions {
+                    let txid = hex::encode(tx.sighash());
+                    if txid == wanted {
+                        found = Some((b.height, txid));
+                        break 'outer;
+                    }
+                }
+            }
+            if let Some((height, txid)) = found {
+                (
+                    "200 OK",
+                    format!(
+                        "{{\"txid\":\"{}\",\"status\":\"confirmed\",\"block_height\":{}}}",
+                        txid, height
+                    ),
+                )
+            } else {
+                ("404 Not Found", "{\"error\":\"tx not found\"}".to_string())
+            }
+        }
     } else if path == "/status" || path == "/status/" {
         let chain = state.chain.lock().expect("chain poisoned");
         let pool = state.pool.lock().expect("pool poisoned");
@@ -2166,6 +2228,10 @@ mod tests {
         assert!(block.contains("\"height\":1"));
         assert!(block.contains("\"tx_count\":1"));
         assert!(block.contains("\"utxo_root\":\""));
+
+        let mempool = get("/mempool");
+        assert!(mempool.starts_with("HTTP/1.1 200 OK"));
+        assert!(mempool.contains("\"count\":0"));
 
         let miss = get("/nope");
         assert!(miss.starts_with("HTTP/1.1 404 Not Found"));
