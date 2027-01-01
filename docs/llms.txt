@@ -11,6 +11,7 @@ Post-quantum Bitcoin: ML-DSA-44/SLH-DSA (FIPS 204/205) signatures from genesis, 
 Repo: https://github.com/BartoszOsiej/pqbit
 Landing: https://bartoszosiej.github.io/pqbit/
 Genesis draft: https://github.com/BartoszOsiej/pqbit/blob/master/GENESIS.md
+Whitepaper: https://github.com/BartoszOsiej/pqbit/blob/master/WHITEPAPER.md
 
 ### talus-process-monitor
 eBPF ransomware detection & response for Linux (Rust + eBPF): sliding-window heuristics over syscalls, automated SIGKILL response, 280k events/s at ~7.6% CPU.

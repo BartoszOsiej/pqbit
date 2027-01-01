@@ -1,0 +1,321 @@
+# pqbit: A Post-Quantum UTXO Blockchain Node on Linux
+
+**Technical whitepaper — DRAFT v0.1, open review**  
+Hartwell Labs · Bartosz Osiej · 2027-01-01  
+Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
+
+> **Status:** this describes a working **testnet node in Rust**, not a launched
+> mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
+> parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
+> policy constants are explicitly undecided. Everything below is verifiable by
+> running `cargo test --release` (65/65 tests) and inspecting the code.
+
+---
+
+## 1. Why a post-quantum UTXO chain
+
+Bitcoin's transaction authorization rests on ECDSA/Schnorr over secp256k1. A
+cryptographically relevant quantum computer running Shor's algorithm recovers a
+private key from a revealed public key; the exposure window is not limited to
+future transactions. Addresses whose public key is already on-chain — P2PK,
+reused P2PKH, bare multisig, and Taproot outputs with revealed script paths —
+are vulnerable to *harvest now, decrypt later*. Roughly 7 million BTC sit in
+such exposed output sets, and BIP-360 (P2MR, merged into the BIPs repository in
+February 2026) exists precisely to migrate them to quantum-resistant commitments.
+
+Migration of an incumbent chain is a coordination problem with a long tail of
+legacy outputs, unclaimed coins, and consensus risk. pqbit takes the opposite
+position: **no legacy ECDSA fallback, ever**. Every output is quantum-resistant
+from block 1. There is no translation layer, no hybrid signature, and no
+migration debate baked into the consensus rules. That choice costs bytes — a
+ML-DSA-44 signature is 2,420 B versus 64 B for Schnorr — and the whole node is
+an exercise in paying that cost honestly rather than hiding it behind marketing.
+
+This document describes the engineering actually implemented in the testnet
+node, including five real bugs found and fixed during development, the
+cryptographic and wire format decisions, and the limits of the current design.
+
+## 2. Cryptographic primitives
+
+pqbit uses only NIST-standardized algorithms via `bitcoinpqc` 0.4:
+
+| Primitive | Role | Key / signature size |
+|---|---|---|
+| ML-DSA-44 (FIPS 204) | Primary spend authorization | 1,312 B pk / 2,420 B sig |
+| SLH-DSA-SHA2-128s (FIPS 205) | Conservative hash-based output type | 32 B pk / 7,856 B sig |
+| SHA-256 | Sighash, block hash, record checksum | 32 B |
+| SHA-256 (single) | PoW target (testnet leading-zero-bit gauge on header preimage) | 32 B |
+| SHA-256d | Block hash (`block.hash()`), txid | 32 B |
+
+No custom primitives, no unreviewed curves, no "quantum-resistant" hash
+renaming.
+
+### 2.1 Day-one dual output types, zero script interpreter
+
+An output commits a serialized verifying key in `TxOut.pubkey`. Its **length is
+its output type**:
+
+- 1,312 B → ML-DSA-44
+- 32 B → SLH-DSA-SHA2-128s
+- any other length → `BadPubKey` (unspendable, rejected at validation)
+
+`algo_for_pubkey()` in `pqbit-core` performs this mapping. When a transaction
+input spends a prevout, `validate_tx_io` resolves the algorithm *from the
+prevout's key length* and additionally requires the signature length to equal
+the exact FIPS size for that algorithm (2,420 B or 7,856 B) before invoking
+verification. A signature produced by the other scheme, a truncated signature,
+or a 64-byte legacy-style signature can never authorize a spend. This gives
+algorithm agility for two schemes with no extra witness byte, no opcode, no VM,
+and no wire-format change: `pubkey` was already length-prefixed.
+
+The sighash preimage is deterministic and length-delimited:
+
+```text
+version (u32 LE)
+|| for each input: prev_txid (32 B) || vout (u32 LE)
+|| for each output: value (u64 LE) || pubkey_len (u32 LE) || pubkey
+|| locktime (u32 LE)
+```
+
+`txid` is double SHA-256 of that preimage. Signature fields are intentionally
+not committed (so inputs can be signed independently), which required fixing an
+early coinbase collision — see §7.1.
+
+## 3. Block and wire format
+
+A `Block` has `height: u64`, `prev_hash: String` (hex, `""` for genesis),
+`timestamp: u64`, `transactions: Vec<Transaction>` (coinbase first), and
+`nonce: u64`. `header_preimage` commits height, prev_hash, timestamp, nonce,
+and the `tx.sighash()` of every transaction; `block.hash()` is SHA-256d of that
+preimage.
+
+Network framing is length-prefixed with magic `0x50514254` (`PQBT`), a wire
+version (`3`), a 1-byte message kind, a `u32` payload length capped at
+`MAX_MSG = 4 MiB`, and a 4-byte truncated SHA-256 checksum. Codecs are explicit
+field-order functions in `node/src/net.rs` — the code is the wire spec; no
+serde, no schema evolution magic.
+
+Transaction encoding (1-in/1-out ML-DSA-44):
+
+```text
+version 4 | locktime 4 | nin 4 | prev_txid 32 | vout 4 | sig_len 4 | sig 2420
+| nout 4 | value 8 | pk_len 4 | pk 1312                    = 3800 bytes
+```
+
+### 3.1 The 4 MiB sync cliff
+
+`MSG_BLOCKS` originally replied with *every* block above the peer's height in
+one frame. With ~3.8 KB signatures and coinbase outputs, an unbounded reply
+exceeded the 4 MiB frame cap after roughly a thousand blocks, so a syncing node
+could never catch up to a mature chain. Replies are now bounded twice: at most
+256 blocks **and** a 4 MiB byte budget (`block_batch`), and `gossip_round` pulls
+long chains across multiple `GETBLOCKS`/`BLOCKS` rounds.
+
+## 4. Consensus rules implemented today
+
+1. **Chaining:** `block.height == tip_height + 1` and `block.prev_hash == tip_hash`.
+2. **PoW:** `block.meets_target(difficulty)` — at least `difficulty` leading
+   zero bits of the first SHA-256 of the header preimage. This is a testnet
+   gauge; the production PoW algorithm is **undecided** (§9).
+3. **Weight budget (draft):** 1 WU = 1 encoded wire byte, no witness discount.
+   `MAX_TX_WEIGHT = 64_000`, `MAX_BLOCK_WEIGHT = 1_000_000`.
+4. **Coinbase:** first transaction only; output commits a valid PQ key; value
+   `minted <= subsidy + sum(block fees)`. Coinbase height is committed in
+   `prev_txid[0..8]` (LE) so coinbase txids do not collide across blocks.
+5. **Spends:** each prevout must exist and be unspent; algorithm derived from
+   prevout key; exact signature length; `verify_pq` must return true; all value
+   sums use checked `u64`; `output_sum <= input_sum`; output keys must be valid
+   PQ keys.
+6. **Fees:** `fee = input_sum - output_sum` per spend, summed into the coinbase
+   allowance. Fees are transfers, not issuance: `total_supply` changes only by
+   `minted`.
+7. **Fork choice:** longest chain by height, difficulty constant (testnet).
+
+### 4.1 Measured weights
+
+| 1-in/1-out spend | pk | sig | Weight (WU) | vs legacy 164 WU |
+|---|---:|---:|---:|---:|
+| Schnorr / ECDSA (reference only, *not supported*) | 32 B | 64 B | 164 | 1.0× |
+| ML-DSA-44 | 1,312 B | 2,420 B | 3,800 | 23.2× |
+| SLH-DSA-SHA2-128s | 32 B | 7,856 B | 7,956 | 48.5× |
+
+`MAX_BLOCK_WEIGHT = 1,000,000` admits roughly 263 ML-DSA-44 1-in/1-out spends
+per block, far below the 4 MiB wire frame and bounding per-block PQ verification
+CPU. Both weight caps are enforced in `validate_tx_io` and `apply_block` — a
+path that shares code with the mempool's admission check.
+
+## 5. State management, reorgs, and durability
+
+### 5.1 Atomic `apply_block` (bug #4)
+
+An early implementation mutated `self.utxos` while iterating transactions and
+used ordinary `+` on `u64` values. In release builds (`overflow-checks = false`)
+a crafted input could wrap the output sum and mint money out of thin air; a
+late invalid transaction could leave a half-applied block in the UTXO set.
+
+`apply_block` now stages every transaction into an uncommitted
+`HashMap<UtxoKey, Option<UtxoVal>>` delta, validates PQ signatures and checked
+value sums against that delta, and commits only after the entire block passes.
+The same delta supplies the reversible undo record for reorgs.
+
+### 5.2 Reorg v2: hash-indexed fork store + UTXO undo log (bug #5)
+
+Version 1 of fork choice had three structural defects:
+
+- The fork store was an unbounded `Vec<Block>` searched linearly by hashing
+  every stored block per ancestor step — O(chain length × branch depth) per
+  reorg, and a memory amplifier fed by unauthenticated peers.
+- On reorg, `*store = ordered` replaced the whole store, wiping competing forks.
+- `store.iter().filter(|b| !new_hashes.contains(...))` treated *every*
+  non-branch block as orphaned and swept its transactions into the mempool —
+  including unvalidated stashed siblings. An attacker could stuff a stashed
+  fork with valid-but-unconfirmed spends and force the node to burn ML-DSA
+  verification CPU on ghost transactions.
+
+Reorg v2 replaces this with:
+
+- `BlockStore` (`node/src/store.rs`): cached block hashes, an O(1)
+  `HashMap<String, usize>` hash index, canonical membership tracking, and a cap
+  of 512 **non-canonical** stashed blocks with oldest-sibling eviction. Canonical
+  blocks are never evicted, so chain growth never disables stashing.
+- `UndoEntry` / `ChainState::reorg_to` (`node/src/chain.rs`): each canonical
+  block stores the exact pre-block values of removed/overwritten UTXOs plus the
+  keys created. A reorg rolls back only to the fork point, validates and applies
+  only the new suffix, and atomically restores the old tip if any new block
+  fails.
+- Orphaned-tx extraction is limited to transactions from *actually
+  disconnected canonical blocks*; stashed siblings never enter the mempool.
+- `GET /status` exposes `forks_stashed`.
+
+Measured on a 200-block chain with an 11-block divergence: **7.0 ms** undo-log
+reorg versus **18.5 ms** replay-from-genesis, with byte-identical UTXO sets.
+
+### 5.3 Crash-safe block log (`node/src/persist.rs`)
+
+A RAM-only node forgets its chain on restart. `serve --chain-file chain.bin`
+appends checksummed records:
+
+```text
+"PQBL" (4 B) | u32 LE payload_len | payload (net::encode_block) | sha256(payload)[0..8]
+```
+
+Every canonical block is `fsync`ed before it is reported as accepted. On open,
+a torn trailing record or checksum mismatch is truncated back to the last valid
+record boundary and `fsync`ed; boot replays all valid blocks through the *full*
+consensus path (PoW, PQ signatures, weight budget), rebuilding `utxos`,
+`total_supply`, and the undo log deterministically. After a reorg, the whole log
+is replaced via write-to-temp + `fsync` + atomic rename + directory `fsync`, so
+a crash cannot expose a half-rewritten chain.
+
+Live proof: a node mined 3 blocks, restarted with `--blocks 0` replaying all 3,
+mined a 4th, and a second restart repaired a 12-byte injected torn tail while
+keeping the identical tip hash and supply.
+
+## 6. P2P, mempool, and fee policy
+
+- **Transport:** length-prefixed framing with magic/version handshake,
+  Ping/Pong liveness, `GETBLOCKS`/`BLOCKS` pull sync, `ADDR`/`GETADDR` address
+  exchange, push block relay, and `TX`/`GETMEMPOOL`/`MEMPOOL` transaction relay.
+  Chain sync always precedes mempool sync so a spend can only be admitted once
+  its prevout exists.
+- **Peer store:** `serve --peers-file` loads known peers at boot and atomically
+  flushes merges after every gossip round; a node with zero seeds can re-discover
+  the mesh from disk alone.
+- **Rate limiting:** per-peer-IP sliding-window limiter (30 connections/min
+  default, hard cap on tracked peers) rejects handshake floods before any
+  shared state is touched; tested with a live flood-rejection test.
+- **Mempool:** bounded at 4,096 txs (FIFO eviction), exact-txid and
+  conflicting-prevout protection, read-only PQ signature validation before
+  admission.
+- **Fee policy (v1):** `Mempool::block_package` greedily picks the admissible
+  transaction with the highest integer fee density
+  (`fee * 1,000,000 / tx_weight`), rechecking UTXO dependencies after every pick
+  so a child is only selected after its parent, capped by `MAX_BLOCK_WEIGHT`.
+  `mine_one` mines that template and sets `coinbase = subsidy + sum(fees)`.
+  No relay feerate floor, RBF, or CPFP packages yet.
+
+Live proof: a node mined 16 blocks including one 7-sat fee spend; final supply
+was 807 pq-sats = 800 subsidy + 7 fee, and boot replay from `chain.bin`
+reproduced the identical tip and supply.
+
+## 7. Five real bugs found during development
+
+1. **Coinbase txid collision.** Height was stored in `prev_txid` but the
+   signature field was empty and not committed in the sighash preimage; every
+   coinbase paid to the same key produced the same txid, so block 2's coinbase
+   collided with block 1's UTXO. Fixed by committing block height in
+   `prev_txid[0..8]` (LE). Caught by the double-spend test.
+2. **4 B → ~320 MB allocation amplifier.** `read_block` trusted a 4-byte
+   transaction count and preallocated a `Vec` before checking the remaining
+   payload bytes. Bounded all element counts against `remaining / min_elem_bytes`
+   before allocating.
+3. **Unauthenticated unbounded fork store.** Peers could push arbitrary
+   same-height siblings into an unbounded `Vec` before PoW was checked. Added a
+   cheap PoW gate *before* any shared mutable state and capped the non-canonical
+   stash at 512 with oldest-sibling eviction.
+4. **Release-mode `u64` wrap + non-atomic `apply_block`.** Ordinary `+` on
+   untrusted values wrapped in release builds, and a late bad tx could leave a
+   partially applied block. Replaced with checked arithmetic and an uncommitted
+   UTXO delta committed only on full success.
+5. **4 MiB sync cliff + reorg v1 sweep.** Unbounded `MSG_BLOCKS` replies broke
+   sync on long PQ chains (§3.1); reorg v1 swept stashed siblings' txs into the
+   mempool and hashed the whole store per ancestor step (§5.2). Fixed by
+   bounded pagination and the hash-indexed store + undo log.
+
+## 8. Fair-launch constitution
+
+- **Zero premine, zero presale.** There is no allocation to buy or negotiate.
+- **Founder stash ≤ 100 pq-coin**, single public address published at genesis,
+  **never spent**; one moved coin voids the project's narrative.
+- **Founder mining rights = everyone else's.** Same difficulty, same subsidy,
+  same rules, no privilege. Anything mined honestly belongs to the miner.
+- **Lab revenue** only around the protocol: grants, enterprise support,
+  documentation — never token sales.
+- **Kill criterion:** fewer than 50 non-founder nodes 6 months after genesis →
+  the coin experiment is frozen and the project reverts to research.
+
+Proposed monetary policy in `GENESIS.md` (all open for review): 21,000,000 cap,
+8 decimals (`pq-sat`), 50 coin/block initial subsidy, 5-minute target interval.
+None of these are finalized.
+
+## 9. Open problems
+
+1. **PoW algorithm.** Undecided. Candidates: RandomX-class (CPU-friendly,
+   botnet exposure) vs memory-hard (ASIC resistance claims age badly). The testnet
+   uses leading-zero-bit SHA-256d solely as a development gauge.
+2. **Block interval** (5 vs 10 minutes) and **final weight budget** — need
+   testnet latency and orphan-rate data with real ML-DSA/SLH-DSA verification.
+3. **SLH-DSA verification cost** (7,856 B signatures, hash-based verification)
+   on constrained hardware and its effect on fee markets.
+4. **Mempool policy:** chained transactions, RBF, CPFP packages, feerate-based
+   eviction, and a minimum relay feerate.
+5. **State commitments:** UTXO commitments / accumulator design to let light
+   clients verify state without downloading full history.
+6. **Formal review:** the core is MIT-licensed and test-covered but has **not**
+   been independently audited. Do not run it with real value.
+
+## 10. Reproducing the measurements
+
+```bash
+git clone https://github.com/BartoszOsiej/pqbit
+cd pqbit
+cargo test --release
+cargo test --release -- --nocapture   # prints PQ weight and reorg timings
+cargo clippy --release --all-targets
+
+# live persistent node with status endpoint
+cargo run -p pqbit --bin pqbit-node -- release -- \
+  serve --blocks 3 --difficulty 12 \
+  --chain-file chain.bin --status-port 8080 --keep-mining
+
+# day-one conservative address, explicit fee spend
+cargo run -p pqbit --bin pqbit-node -- wallet --write --algo slh-dsa-sha2-128s
+cargo run -p pqbit --bin pqbit-node -- send --fee 7 \
+  --pk pqbit.pk --sk pqbit.sk --owned utxos.txt --to <pubkey-hex> --out tx.hex
+```
+
+---
+
+*No investment advice, no coin promotion, no launch promises. Technical review
+and bug reports are welcome via GitHub Issues on
+[BartoszOsiej/pqbit](https://github.com/BartoszOsiej/pqbit/issues).*
