@@ -132,6 +132,9 @@ enum Cmd {
         /// Explicit fee in pq-sats (input - output), paid to the miner
         #[arg(long, default_value_t = 0)]
         fee: u64,
+        /// Amount to send in pq-sats (default: sweep all owned UTXOs)
+        #[arg(long)]
+        amount: Option<u64>,
     },
     /// Mine a local chain and gossip with peers: `pqbit-node serve --seed 127.0.0.1:18445`
     Serve {
@@ -191,6 +194,51 @@ fn create_private_file(path: &str) -> std::io::Result<std::fs::File> {
 #[cfg(not(unix))]
 fn create_private_file(path: &str) -> std::io::Result<std::fs::File> {
     std::fs::File::create(path)
+}
+
+#[derive(Debug)]
+struct SpendPlan {
+    inputs: Vec<(u64, String, u32)>,
+    send_value: u64,
+    change: u64,
+}
+
+/// Select owned UTXOs to cover `amount + fee` (or sweep when `amount` is None).
+/// Returns selected inputs, send value, change, and fee.
+fn plan_spend(
+    mut owned: Vec<(u64, String, u32)>,
+    amount: Option<u64>,
+    fee: u64,
+) -> Result<SpendPlan, String> {
+    if owned.is_empty() {
+        return Err("no owned UTXO".to_string());
+    }
+    // Deterministic: largest-first reduces input count for typical wallets.
+    owned.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let total: u64 = owned.iter().map(|(v, _, _)| *v).sum();
+    let send_value = amount.unwrap_or_else(|| total.saturating_sub(fee));
+    let needed = send_value
+        .checked_add(fee)
+        .ok_or_else(|| "amount+fee overflow".to_string())?;
+    let mut selected = Vec::new();
+    let mut sum: u64 = 0;
+    for u in owned {
+        if sum >= needed {
+            break;
+        }
+        sum = sum.saturating_add(u.0);
+        selected.push(u);
+    }
+    if sum < needed {
+        return Err(format!(
+            "not enough funds: need {needed} (amount {send_value} + fee {fee}), have {sum}"
+        ));
+    }
+    Ok(SpendPlan {
+        inputs: selected,
+        send_value,
+        change: sum - needed,
+    })
 }
 
 fn main() {
@@ -342,6 +390,7 @@ key signs spends. Re-run with --write to store as files."
             to,
             out,
             fee,
+            amount,
         } => {
             use pqbit_core::{sign_pq, verify_pq, Transaction, TxIn, TxOut};
             use std::io::Write;
@@ -355,59 +404,85 @@ key signs spends. Re-run with --write to store as files."
                 .expect("read pk (run `wallet --write` first)")
                 .trim()
                 .to_string();
+            let pk_bytes = hex::decode(&pk_hex).expect("pk hex");
+            let algo = algo_for_pubkey(&pk_bytes).unwrap_or_else(|| {
+                eprintln!("ERROR: public key is not a supported PQ output type");
+                std::process::exit(1);
+            });
             let to_bytes = hex::decode(&to).expect("to hex");
             if algo_for_pubkey(&to_bytes).is_none() {
                 eprintln!("ERROR: recipient key is not a supported PQ output type");
                 std::process::exit(1);
             }
 
-            // first UTXO owned by our pk: extended dump format "value pubkey txid vout"
+            // Collect owned UTXOs: extended dump format "value pubkey txid vout".
+            // Pick enough inputs to cover amount+fee (or sweep all when amount is None).
             let raw = std::fs::read_to_string(&owned).expect("read owned");
-            let mut found: Option<(u64, String, u32)> = None;
+            let mut owned_utxos: Vec<(u64, String, u32)> = Vec::new();
             for line in raw.lines() {
                 let it: Vec<&str> = line.split_whitespace().collect();
                 if it.len() == 4 && it[1] == pk_hex {
-                    found = Some((
+                    owned_utxos.push((
                         it[0].parse().expect("value"),
                         it[2].to_string(),
                         it[3].parse().expect("vout"),
                     ));
-                    break;
                 }
             }
-            let (value, txid_hex, vout) =
-                found.expect("no owned UTXO in file (need --extended dump)");
-            let out_value = value.checked_sub(fee).unwrap_or_else(|| {
-                eprintln!("ERROR: fee {fee} exceeds UTXO value {value}");
+            if owned_utxos.is_empty() {
+                eprintln!("ERROR: no owned UTXO in file (need --extended dump)");
                 std::process::exit(1);
-            });
+            }
+            let plan = match plan_spend(owned_utxos, amount, fee) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let selected = plan.inputs;
+            let selected_sum: u64 = selected.iter().map(|(v, _, _)| *v).sum();
+            let target = plan.send_value;
+            let change = plan.change;
 
             let mut tx = Transaction {
                 version: 1,
-                inputs: vec![TxIn {
-                    prev_txid: hex::decode(&txid_hex)
-                        .expect("txid")
-                        .try_into()
-                        .expect("32 bytes"),
-                    vout,
-                    signature: vec![],
-                }],
-                outputs: vec![TxOut {
-                    value: out_value,
-                    pubkey: to_bytes,
-                }],
+                inputs: selected
+                    .iter()
+                    .map(|(_, txid_hex, vout)| TxIn {
+                        prev_txid: hex::decode(txid_hex)
+                            .expect("txid")
+                            .try_into()
+                            .expect("32 bytes"),
+                        vout: *vout,
+                        signature: vec![],
+                    })
+                    .collect(),
+                outputs: {
+                    let mut outs = vec![TxOut {
+                        value: target,
+                        pubkey: to_bytes.clone(),
+                    }];
+                    if change > 0 {
+                        outs.push(TxOut {
+                            value: change,
+                            pubkey: pk_bytes.clone(),
+                        });
+                    }
+                    outs
+                },
                 locktime: 0,
             };
-            let pk_bytes = hex::decode(&pk_hex).expect("pk hex");
-            let algo = algo_for_pubkey(&pk_bytes).unwrap_or_else(|| {
-                eprintln!("ERROR: public key is not a supported PQ output type");
-                std::process::exit(1);
-            });
-            tx.inputs[0].signature = sign_pq(algo, &sk_bytes, &tx.sighash()).expect("sign");
+            let msg = tx.sighash();
+            for inp in &mut tx.inputs {
+                inp.signature = sign_pq(algo, &sk_bytes, &msg).expect("sign");
+            }
 
-            // self-check before writing: the spend must verify against our own pk
-            let ok =
-                verify_pq(algo, &pk_bytes, &tx.sighash(), &tx.inputs[0].signature).unwrap_or(false);
+            // self-check before writing: every spend must verify against our own pk
+            let ok = tx
+                .inputs
+                .iter()
+                .all(|inp| verify_pq(algo, &pk_bytes, &msg, &inp.signature).unwrap_or(false));
             if !ok {
                 eprintln!("ERROR: signed tx failed self-verification against {pk} — aborting");
                 std::process::exit(1);
@@ -418,11 +493,18 @@ key signs spends. Re-run with --write to store as files."
             f.write_all(hex::encode(&wire).as_bytes()).expect("write");
             println!("signed spend:");
             println!(
-                "  spends  : txid {}… vout {vout} ({} pq-sats)",
-                &txid_hex[..16.min(txid_hex.len())],
-                value
+                "  inputs  : {} ({} pq-sats total)",
+                tx.inputs.len(),
+                selected_sum
             );
-            println!("  to      : {}…", &to[..16.min(to.len())]);
+            println!(
+                "  to      : {}… ({} pq-sats)",
+                &to[..16.min(to.len())],
+                target
+            );
+            if change > 0 {
+                println!("  change  : {change} pq-sats (back to sender)");
+            }
             println!("  fee     : {fee} pq-sats (paid to miner)");
             println!("  tx file : {out} (wire hex — inject via `submit` or `broadcast`)");
         }
@@ -736,6 +818,38 @@ key signs spends. Re-run with --write to store as files."
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_spend_sweeps_all_when_amount_missing() {
+        let utxos = vec![(30, "a".repeat(64), 0), (20, "b".repeat(64), 1)];
+        let p = plan_spend(utxos, None, 3).expect("plan");
+        assert_eq!(p.send_value, 47);
+        assert_eq!(p.change, 0);
+        assert_eq!(p.inputs.len(), 2);
+    }
+
+    #[test]
+    fn plan_spend_selects_multiple_and_returns_change() {
+        let utxos = vec![
+            (10, "a".repeat(64), 0),
+            (25, "b".repeat(64), 0),
+            (15, "c".repeat(64), 1),
+        ];
+        let p = plan_spend(utxos, Some(30), 2).expect("plan");
+        assert_eq!(p.send_value, 30);
+        // largest-first: 25 + 15 covers 32
+        let sum: u64 = p.inputs.iter().map(|(v, _, _)| *v).sum();
+        assert_eq!(sum, 40);
+        assert_eq!(p.change, 8);
+        assert_eq!(p.inputs.len(), 2);
+    }
+
+    #[test]
+    fn plan_spend_rejects_insufficient_funds() {
+        let utxos = vec![(10, "a".repeat(64), 0)];
+        let err = plan_spend(utxos, Some(10), 1).unwrap_err();
+        assert!(err.contains("not enough funds"));
+    }
 
     #[test]
     #[cfg(unix)]
