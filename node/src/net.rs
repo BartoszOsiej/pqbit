@@ -836,8 +836,11 @@ impl NodeState {
                 .iter()
                 .flat_map(|b| b.transactions.iter().skip(1).cloned())
                 .collect();
-            let mut pool = self.pool.lock().expect("pool poisoned");
+            // Lock order is chain → pool everywhere (mine_one and the status
+            // endpoint hold chain while taking pool; taking pool first here
+            // could deadlock with them).
             let chain = self.chain.lock().expect("chain poisoned");
+            let mut pool = self.pool.lock().expect("pool poisoned");
             for tx in &orphaned_txs {
                 let _ = pool.accept(tx, &chain);
             }
@@ -933,8 +936,9 @@ pub fn handle_conn(mut stream: TcpStream, state: &NodeState) -> Result<(), NetEr
             }
             MSG_TX => {
                 let txs = Mempool::decode_all(&m.payload)?;
-                let mut pool = state.pool.lock().expect("pool poisoned");
+                // chain → pool lock order (same as mining and status).
                 let chain = state.chain.lock().expect("chain poisoned");
+                let mut pool = state.pool.lock().expect("pool poisoned");
                 for tx in &txs {
                     // admission errors are fine: duplicates/conflicts happen
                     // in every healthy network; a *signature* failure here is
@@ -1261,8 +1265,9 @@ pub fn gossip_round(peer: &str, state: &NodeState) -> Result<GossipRound, NetErr
         return Err(NetError::UnknownMsg(m.kind));
     }
     {
-        let mut pool = state.pool.lock().expect("pool poisoned");
+        // chain → pool lock order (same as mining and status).
         let chain = state.chain.lock().expect("chain poisoned");
+        let mut pool = state.pool.lock().expect("pool poisoned");
         for tx in Mempool::decode_all(&m.payload)? {
             if pool.accept(&tx, &chain).is_ok() {
                 round.txs += 1;
@@ -1341,8 +1346,12 @@ pub fn mine_one(state: &NodeState, difficulty: u32, max_nonce: u64) -> Result<Bl
     let mined = mine_block(blk, difficulty, max_nonce).ok_or(NetError::Io(
         std::io::Error::other("mining budget exhausted"),
     ))?;
-    // Re-validate under the lock: the tip may have moved while we mined
+    // Re-validate under the locks: the tip may have moved while we mined
     // (a peer block won the race) — then our block is simply stale, drop it.
+    // Take the ingestion lock so chain, store, and durable log commit in the
+    // same order as an incoming P2P block or reorg (otherwise a concurrent
+    // reorg rewrite could drop this block from the log while RAM keeps it).
+    let _ingest = state.ingest.lock().expect("ingest poisoned");
     let mut chain = state.chain.lock().expect("chain poisoned");
     if chain.tip_height + 1 != mined.height || chain.tip_hash != mined.prev_hash {
         return Err(NetError::Io(std::io::Error::other(

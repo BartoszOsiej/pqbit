@@ -236,7 +236,13 @@ still fails (e.g. ENOSPC), ingestion rolls back the in-memory chain (`roll_back_
 or `roll_back_to` + old suffix reapply), truncates store insertions
 (`truncate_to_len`), and restores the previous canonical hash set so RAM never
 claims a block absent from disk. Both paths have regression tests, including a
-four-thread race on the same incoming block.
+four-thread race on the same incoming block. `mine_one` takes the same
+`ingest` lock around its stale-tip recheck, apply, store push, and log append,
+so a concurrent reorg rewrite cannot drop a freshly mined block from the log
+while RAM keeps it. Shared-state lock order is fixed at `chain → pool`
+(status, mining, inbound TX admission, gossip mempool merge, and reorg orphan
+re-admission all follow it), ruling out a `chain`/`pool` deadlock between a
+mining node and its P2P threads.
 
 ## 6. P2P, mempool, and fee policy
 
