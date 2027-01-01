@@ -21,7 +21,7 @@
 
 #![allow(dead_code)]
 
-use crate::chain::{coinbase, mine_block, Block, ChainState, NodeError};
+use crate::chain::{mine_block, Block, ChainState, NodeError};
 use crate::mempool::Mempool;
 use crate::persist::BlockLog;
 pub use crate::store::{BlockStore, MAX_FORK_BLOCKS};
@@ -1243,34 +1243,22 @@ pub fn gossiper_loop(
 /// Returns the mined block. This is the primitive behind `--keep-mining`:
 /// founder and everyone else mine by the same rules after genesis.
 pub fn mine_one(state: &NodeState, difficulty: u32, max_nonce: u64) -> Result<Block, NetError> {
-    // Snapshot the template under a SHORT lock — the PoW loop itself runs
-    // lock-free so network handling is never starved by mining.
+    // Snapshot the fee-rate-ordered template under a SHORT lock — the PoW loop
+    // itself runs lock-free so network handling is never starved by mining.
     let (tip_height, tip_hash, txs) = {
         let chain = state.chain.lock().expect("chain poisoned");
-        let txs: Vec<pqbit_core::Transaction> = state
-            .pool
-            .lock()
-            .expect("pool poisoned")
-            .txs()
-            .into_iter()
-            .cloned()
-            .collect();
+        let txs = state.pool.lock().expect("pool poisoned").block_package(
+            &chain,
+            &state.miner_key,
+            state.reward,
+        );
         (chain.tip_height, chain.tip_hash.clone(), txs)
     };
     let blk = Block {
         height: tip_height + 1,
         prev_hash: tip_hash,
         timestamp: now_unix(),
-        transactions: {
-            let mut v = Vec::with_capacity(txs.len() + 1);
-            v.push(coinbase(
-                (*state.miner_key).clone(),
-                state.reward,
-                tip_height + 1,
-            ));
-            v.extend(txs);
-            v
-        },
+        transactions: txs,
         nonce: 0,
     };
     let mined = mine_block(blk, difficulty, max_nonce).ok_or(NetError::Io(
@@ -1343,6 +1331,7 @@ pub fn pull_blocks(addr: &str, from_height: u64) -> Result<(u64, Vec<Block>), Ne
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::coinbase;
     use pqbit_core::{generate_pq_keypair, SigAlgo, Transaction, TxOut};
 
     const D: u32 = 8;
@@ -2211,5 +2200,52 @@ mod tests {
                 vec![b1.hash(), b2b.hash(), b3.hash(), b4.hash()]
             );
         }
+    }
+
+    #[test]
+    fn mine_one_packs_fee_into_coinbase_and_drains_pool() {
+        use pqbit_core::sign_pq;
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
+        let mut st = ChainState::new(D);
+        let b1 = crate::chain::mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1)],
+                nonce: 0,
+            },
+            D,
+            2_000_000,
+        )
+        .expect("mine");
+        st.apply_block(&b1, REWARD).unwrap();
+        let n = node_with(st, vec![b1.clone()], "10.0.0.25:18444");
+
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![pqbit_core::TxIn {
+                prev_txid: b1.transactions[0].sighash(),
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: REWARD - 7,
+                pubkey: to.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &kp.secret_key.bytes, &spend.sighash()).unwrap();
+        n.pool.lock().unwrap().accept(&spend, &n.chain.lock().unwrap()).unwrap();
+
+        let mined = mine_one(&n, D, 2_000_000).expect("mine fee block");
+        assert_eq!(mined.transactions.len(), 2);
+        assert_eq!(mined.transactions[0].outputs[0].value, REWARD + 7);
+        assert_eq!(mined.transactions[1].sighash(), spend.sighash());
+        assert!(n.pool.lock().unwrap().is_empty());
+        assert_eq!(n.chain.lock().unwrap().total_supply, 2 * REWARD + 7);
+        assert_eq!(n.best_height(), 2);
     }
 }

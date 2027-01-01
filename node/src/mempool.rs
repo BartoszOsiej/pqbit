@@ -6,17 +6,21 @@
 //!   3. bounded pool (MAX_POOL txs), oldest evicted (FIFO),
 //!   4. wire relay: TX / GETMEMPOOL / MEMPOOL messages on the existing
 //!      framing, reusing gossip_round's connection pattern,
-//!   5. miner integration: `serve` now packs mempool spends into new blocks
-//!      on top of the coinbase — after genesis this is how a founder mines
-//!      on equal footing with everyone else (coinbase to own key, spends
-//!      require their own UTXOs + ML-DSA signature, no special privileges).
+//!   5. miner integration: `serve` packs mempool spends into new blocks on top
+//!      of the coinbase via a dependency-aware fee-rate assembler — after
+//!      genesis this is how a founder mines on equal footing with everyone
+//!      else (coinbase to own key, spends require their own UTXOs + PQ
+//!      signature, no special privileges).
 //!
-//! Deliberately NOT here yet: fee policy (testnet coins are free),
-//! RBF/replace-by-fee, child-pays-for-parent, eviction by feerate.
+//! Fee policy (v1): implicit fee = input_sum - output_sum, paid to the miner
+//! through the coinbase (consensus-enforced in `chain::apply_block`); the
+//! assembler orders admissible transactions by fee per 1e6 weight units and
+//! re-checks dependencies after every pick. Deliberately NOT here yet:
+//! RBF/replace-by-fee, child-pays-for-parent packages, feerate-based eviction.
 
 #![allow(dead_code)]
 
-use crate::chain::{ChainState, NodeError};
+use crate::chain::{coinbase, tx_weight, ChainState, NodeError, MAX_BLOCK_WEIGHT};
 use pqbit_core::Transaction;
 use std::collections::HashMap;
 
@@ -27,6 +31,8 @@ pub struct Mempool {
     /// txid_hex → transaction, insertion-ordered via a Vec of txids.
     txs: HashMap<String, Transaction>,
     order: Vec<String>,
+    /// txid_hex → fee (input_sum - output_sum) computed at admission.
+    fees: HashMap<String, u64>,
     /// Every prevout currently spent by a pooled tx: (txid_hex, vout) → txid_hex.
     spent: HashMap<(String, u32), String>,
 }
@@ -59,13 +65,14 @@ impl Mempool {
         Self {
             txs: HashMap::new(),
             order: Vec::new(),
+            fees: HashMap::new(),
             spent: HashMap::new(),
         }
     }
 
     /// Validate + admit one transaction.
     pub fn accept(&mut self, tx: &Transaction, chain: &ChainState) -> Result<(), MempoolError> {
-        chain.validate_spend(tx).map_err(MempoolError::Invalid)?;
+        let fee = chain.validate_spend(tx).map_err(MempoolError::Invalid)?;
 
         let txid = hex::encode(tx.sighash());
         if self.txs.contains_key(&txid) {
@@ -86,8 +93,17 @@ impl Mempool {
             self.spent.insert(key, txid.clone());
         }
         self.order.push(txid.clone());
-        self.txs.insert(txid, tx.clone());
+        self.txs.insert(txid.clone(), tx.clone());
+        self.fees.insert(txid, fee);
         Ok(())
+    }
+
+    /// Fee left by a pooled transaction (input_sum - output_sum).
+    pub fn fee_of(&self, tx: &Transaction) -> u64 {
+        self.fees
+            .get(&hex::encode(tx.sighash()))
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn get(&self, txid: &str) -> Option<&Transaction> {
@@ -110,6 +126,73 @@ impl Mempool {
             .collect()
     }
 
+    /// Assemble a complete block body (coinbase first, then spends) from the
+    /// pool, maximizing fee density subject to `MAX_BLOCK_WEIGHT` and UTXO
+    /// dependencies.
+    ///
+    /// Each iteration picks the currently admissible tx with the highest
+    /// `fee * 1_000_000 / tx_weight` (integer cross-multiplication, no floats),
+    /// then applies it to a working UTXO snapshot so a child can only be picked
+    /// after its parent. The coinbase pays `reward + sum(fees)` — consensus
+    /// verifies this exact bound in `chain::apply_block`.
+    pub fn block_package(
+        &self,
+        chain: &ChainState,
+        miner_pk: &[u8],
+        reward: u64,
+    ) -> Vec<Transaction> {
+        let height = chain.tip_height + 1;
+        let mut work = ChainState {
+            utxos: chain.utxos.clone(),
+            ..ChainState::new(0)
+        };
+        let mut remaining: Vec<&Transaction> = self.txs.values().collect();
+        let mut picked: Vec<Transaction> = Vec::new();
+        let mut fees = 0u64;
+        // header (height, timestamp, nonce, prev_hash len, ntx) + 64-char hash
+        let mut weight = 8 + 8 + 8 + 4 + 4 + 64;
+        let cb_size = tx_weight(&coinbase(miner_pk.to_vec(), reward, height));
+        let budget = MAX_BLOCK_WEIGHT.saturating_sub(cb_size);
+
+        loop {
+            let mut best: Option<(u128, usize, u64)> = None;
+            for (i, tx) in remaining.iter().enumerate() {
+                let Ok(fee) = work.validate_spend(tx) else {
+                    continue; // parent not yet picked, or prevout already spent
+                };
+                let score = (fee as u128) * 1_000_000 / (tx_weight(tx) as u128).max(1);
+                let better = match best {
+                    Some((bs, bi, _)) => score > bs || (score == bs && i < bi),
+                    None => true,
+                };
+                if better {
+                    best = Some((score, i, fee));
+                }
+            }
+            let Some((_, idx, fee)) = best else { break };
+            let tx = remaining.remove(idx);
+            let next_weight = weight + tx_weight(tx);
+            if next_weight > budget {
+                break;
+            }
+            // Already validated against `work`; applying updates in-package
+            // prevouts for dependent children.
+            let _ = work.apply_tx_to_utxos(tx);
+            weight = next_weight;
+            fees = fees.saturating_add(fee);
+            picked.push(tx.clone());
+        }
+
+        let mut body = Vec::with_capacity(picked.len() + 1);
+        body.push(coinbase(
+            miner_pk.to_vec(),
+            reward.saturating_add(fees),
+            height,
+        ));
+        body.extend(picked);
+        body
+    }
+
     /// Drop one tx (e.g. after it was mined into a block) and every pooled tx
     /// that conflicts with it (spent the same prevouts).
     pub fn remove_mined(&mut self, tx: &Transaction) {
@@ -127,6 +210,7 @@ impl Mempool {
             }
         }
         for id in to_drop {
+            self.fees.remove(&id);
             if let Some(t) = self.txs.remove(&id) {
                 for txin in &t.inputs {
                     let key = (hex::encode(txin.prev_txid), txin.vout);
@@ -463,5 +547,120 @@ mod tests {
         // recipient now holds the spent value as a UTXO
         let txid = hex::encode(tx.sighash());
         assert!(st.utxos.contains_key(&(txid, 0u32)));
+    }
+
+    /// Sign a spend of one specific UTXO, paying `value` to `to`.
+    fn spend_utxo(
+        kp: &pqbit_core::KeyPair,
+        key: &(String, u32),
+        value: u64,
+        to: Vec<u8>,
+    ) -> Transaction {
+        let mut tx = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: hex::decode(&key.0).unwrap().try_into().unwrap(),
+                vout: key.1,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut { value, pubkey: to }],
+            locktime: 0,
+        };
+        tx.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &kp.secret_key.bytes, &tx.sighash()).unwrap();
+        tx
+    }
+
+    #[test]
+    fn block_package_orders_by_feerate_and_pays_fees_to_coinbase() {
+        use crate::chain::block_weight;
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        for h in 1..=2 {
+            let blk = crate::chain::Block {
+                height: h,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: 1_700_000_000 + h,
+                transactions: vec![crate::chain::coinbase(
+                    kp.public_key.bytes.clone(),
+                    REWARD,
+                    h,
+                )],
+                nonce: 0,
+            };
+            let mined = crate::chain::mine_block(blk, D, 2_000_000).unwrap();
+            st.apply_block(&mined, REWARD).unwrap();
+        }
+        let mut keys: Vec<(String, u32)> = st.utxos.keys().cloned().collect();
+        keys.sort();
+        let low = spend_utxo(&kp, &keys[0], 49, to.public_key.bytes.clone()); // fee 1
+        let high = spend_utxo(&kp, &keys[1], 40, to.public_key.bytes.clone()); // fee 10
+
+        let mut pool = Mempool::new();
+        pool.accept(&low, &st).expect("low fee accepted");
+        pool.accept(&high, &st).expect("high fee accepted");
+        assert_eq!(pool.fee_of(&low), 1);
+        assert_eq!(pool.fee_of(&high), 10);
+
+        let body = pool.block_package(&st, &kp.public_key.bytes, REWARD);
+        assert_eq!(body.len(), 3); // coinbase + 2 spends
+        assert_eq!(body[0].outputs[0].value, REWARD + 11);
+        assert_eq!(body[1].sighash(), high.sighash(), "highest feerate first");
+        assert_eq!(body[2].sighash(), low.sighash());
+
+        let blk = crate::chain::Block {
+            height: st.tip_height + 1,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_000_100,
+            transactions: body,
+            nonce: 0,
+        };
+        assert!(block_weight(&blk) <= crate::chain::MAX_BLOCK_WEIGHT);
+        let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
+        st.apply_block(&mined, REWARD).expect("assembled block is consensus-valid");
+        assert_eq!(st.total_supply, 3 * REWARD + 11);
+    }
+
+    #[test]
+    fn block_package_respects_child_after_parent_dependency() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let (st, _) = one_block(&kp);
+        let key = st.utxos.keys().next().unwrap().clone();
+        let parent = spend_utxo(&kp, &key, 49, to.public_key.bytes.clone()); // fee 1
+        let child = spend_utxo(
+            &to,
+            &(hex::encode(parent.sighash()), 0),
+            34,
+            kp.public_key.bytes.clone(),
+        ); // fee 15, higher than parent but depends on it
+        let mut pool = Mempool::new();
+        // Simulate a chained-pool entry (v1 admission is standalone-only).
+        let pid = hex::encode(parent.sighash());
+        let cid = hex::encode(child.sighash());
+        pool.txs.insert(pid.clone(), parent.clone());
+        pool.txs.insert(cid.clone(), child.clone());
+        pool.fees.insert(pid.clone(), 1);
+        pool.fees.insert(cid.clone(), 15);
+        pool.order = vec![pid, cid];
+
+        let body = pool.block_package(&st, &kp.public_key.bytes, REWARD);
+        assert_eq!(body.len(), 3);
+        assert_eq!(body[1].sighash(), parent.sighash(), "parent before child");
+        assert_eq!(body[2].sighash(), child.sighash());
+        assert_eq!(body[0].outputs[0].value, REWARD + 16);
+
+        let blk = crate::chain::Block {
+            height: st.tip_height + 1,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_000_100,
+            transactions: body,
+            nonce: 0,
+        };
+        let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
+        st.clone()
+            .apply_block(&mined, REWARD)
+            .expect("parent+child block valid");
     }
 }

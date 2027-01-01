@@ -129,6 +129,9 @@ enum Cmd {
         to: String,
         #[arg(long)]
         out: String,
+        /// Explicit fee in pq-sats (input - output), paid to the miner
+        #[arg(long, default_value_t = 0)]
+        fee: u64,
     },
     /// Mine a local chain and gossip with peers: `pqbit-node serve --seed 127.0.0.1:18445`
     Serve {
@@ -311,6 +314,7 @@ key signs spends. Re-run with --write to store as files."
             owned,
             to,
             out,
+            fee,
         } => {
             use pqbit_core::{sign_pq, verify_pq, Transaction, TxIn, TxOut};
             use std::io::Write;
@@ -342,6 +346,10 @@ key signs spends. Re-run with --write to store as files."
             }
             let (value, txid_hex, vout) =
                 found.expect("no owned UTXO in file (need --extended dump)");
+            let out_value = value.checked_sub(fee).unwrap_or_else(|| {
+                eprintln!("ERROR: fee {fee} exceeds UTXO value {value}");
+                std::process::exit(1);
+            });
 
             let mut tx = Transaction {
                 version: 1,
@@ -354,7 +362,7 @@ key signs spends. Re-run with --write to store as files."
                     signature: vec![],
                 }],
                 outputs: vec![TxOut {
-                    value,
+                    value: out_value,
                     pubkey: to_bytes,
                 }],
                 locktime: 0,
@@ -384,7 +392,8 @@ key signs spends. Re-run with --write to store as files."
                 value
             );
             println!("  to      : {}…", &to[..16.min(to.len())]);
-            println!("  tx file : {out} (wire hex — inject via a future `submit` RPC)");
+            println!("  fee     : {fee} pq-sats (paid to miner)");
+            println!("  tx file : {out} (wire hex — inject via `submit` or `broadcast`)");
         }
         Cmd::Submit { tx, utxos } => {
             use crate::mempool::Mempool;

@@ -255,25 +255,33 @@ impl ChainState {
         // 3. transactions into an uncommitted delta
         let mut delta: HashMap<UtxoKey, Option<UtxoVal>> = HashMap::new();
         let mut minted = 0u64;
+        let mut fees = 0u64;
         for (idx, tx) in block.transactions.iter().enumerate() {
             if idx == 0 {
-                // coinbase: no inputs to verify, mints reward
+                // coinbase: no inputs to verify; its value is capped at
+                // reward + fees of the spends in this block (checked below).
                 let out = tx.outputs.first().ok_or(NodeError::Overspend)?;
                 if algo_for_pubkey(&out.pubkey).is_none() {
                     return Err(NodeError::BadPubKey);
                 }
                 minted = out.value;
-                if minted > reward {
-                    return Err(NodeError::Overspend);
-                }
                 let key = (hex::encode(tx.sighash()), 0u32);
                 if get_utxo(&self.utxos, &delta, &key).is_some() {
                     return Err(NodeError::DoubleSpend);
                 }
                 delta.insert(key, Some((out.value, out.pubkey.clone())));
             } else {
-                self.apply_spend(tx, &mut delta)?;
+                fees = fees
+                    .checked_add(self.apply_spend(tx, &mut delta)?)
+                    .ok_or(NodeError::Overspend)?;
             }
+        }
+        // Fee accounting: input - output of every spend goes to the miner via
+        // the coinbase, never silently burned. Fees are transfers (already in
+        // `total_supply`), only `minted` increases supply.
+        let allowed = reward.checked_add(fees).ok_or(NodeError::Overspend)?;
+        if minted > allowed {
+            return Err(NodeError::Overspend);
         }
         let new_supply = self
             .total_supply
@@ -404,19 +412,37 @@ impl ChainState {
     }
 
     /// Read-only validation of a standalone transaction against the current
-    /// UTXO set (no mutation). Used by the mempool before admitting a tx;
-    /// the state-changing path is `apply_spend`.
-    pub fn validate_spend(&self, tx: &Transaction) -> Result<(), NodeError> {
+    /// UTXO set (no mutation). Returns `input_sum - output_sum` (the fee).
+    /// Used by the mempool before admitting a tx; the state-changing path is
+    /// `apply_spend`.
+    pub fn validate_spend(&self, tx: &Transaction) -> Result<u64, NodeError> {
         validate_tx_io(tx, |key| self.utxos.get(key).cloned())
     }
 
-    /// Verify one spend transaction against `base` + uncommitted `delta`.
+    /// Apply one validated spend directly to `self.utxos` (no PoW/coinbase).
+    /// Used by the fee-rate block assembler to track in-package prevouts.
+    pub fn apply_tx_to_utxos(&mut self, tx: &Transaction) -> Result<u64, NodeError> {
+        let fee = self.validate_spend(tx)?;
+        for txin in &tx.inputs {
+            self.utxos
+                .remove(&(hex::encode(txin.prev_txid), txin.vout));
+        }
+        let txid = hex::encode(tx.sighash());
+        for (i, out) in tx.outputs.iter().enumerate() {
+            self.utxos
+                .insert((txid.clone(), i as u32), (out.value, out.pubkey.clone()));
+        }
+        Ok(fee)
+    }
+
+    /// Verify one spend transaction against `base` + uncommitted `delta`,
+    /// returning the fee left by the transaction.
     fn apply_spend(
         &self,
         tx: &Transaction,
         delta: &mut HashMap<UtxoKey, Option<UtxoVal>>,
-    ) -> Result<(), NodeError> {
-        validate_tx_io(tx, |key| get_utxo(&self.utxos, delta, key))?;
+    ) -> Result<u64, NodeError> {
+        let fee = validate_tx_io(tx, |key| get_utxo(&self.utxos, delta, key))?;
         let sighash = tx.sighash();
         for txin in &tx.inputs {
             let key = (hex::encode(txin.prev_txid), txin.vout);
@@ -433,16 +459,17 @@ impl ChainState {
             }
             delta.insert(key, Some((out.value, out.pubkey.clone())));
         }
-        Ok(())
+        Ok(fee)
     }
 }
 
 /// Value-overflow-safe, PQ-verified validation of a transaction's inputs and
 /// outputs. `lookup` abstracts the committed set vs. an in-block delta.
+/// Returns the fee (`input_sum - output_sum`) left for the miner.
 fn validate_tx_io(
     tx: &Transaction,
     lookup: impl Fn(&UtxoKey) -> Option<UtxoVal>,
-) -> Result<(), NodeError> {
+) -> Result<u64, NodeError> {
     if tx_weight(tx) > MAX_TX_WEIGHT {
         return Err(NodeError::TooHeavy);
     }
@@ -480,7 +507,7 @@ fn validate_tx_io(
     if output_sum > input_sum {
         return Err(NodeError::Overspend);
     }
-    Ok(())
+    Ok(input_sum - output_sum)
 }
 
 /// Simple miner: increment nonce until target met.
@@ -1308,5 +1335,87 @@ mod tests {
         );
         assert!(w < MAX_TX_WEIGHT);
         assert!(w > 7_000); // 7956 WU = 48.5x a 164 WU legacy 1-in/1-out spend
+    }
+
+    #[test]
+    fn fees_are_paid_to_miner_not_burned() {
+        use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        let cb1 = mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&cb1, 50).unwrap();
+
+        // Spend 50 -> 40 (fee 10).
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: cb1.transactions[0].sighash(),
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 40,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &a.secret_key.bytes, &spend.sighash()).unwrap();
+        assert_eq!(st.validate_spend(&spend), Ok(10));
+
+        // Coinbase claiming reward + fee (60) is valid; supply = 50 + 60 = 110.
+        let cb2 = mine_block(
+            Block {
+                height: 2,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: 1_700_000_001,
+                transactions: vec![
+                    coinbase(a.public_key.bytes.clone(), 60, 2),
+                    spend.clone(),
+                ],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&cb2, 50).unwrap();
+        assert_eq!(st.total_supply, 110);
+        assert_eq!(st.balance_of(&b.public_key.bytes), 40);
+        assert_eq!(st.balance_of(&a.public_key.bytes), 60);
+
+        // Coinbase claiming more than reward + fees is rejected atomically.
+        let mut st2 = ChainState::new(D);
+        st2.apply_block(&cb1, 50).unwrap();
+        let greedy = mine_block(
+            Block {
+                height: 2,
+                prev_hash: st2.tip_hash.clone(),
+                timestamp: 1_700_000_001,
+                transactions: vec![
+                    coinbase(a.public_key.bytes.clone(), 61, 2),
+                    spend,
+                ],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(st2.apply_block(&greedy, 50), Err(NodeError::Overspend));
+        assert_eq!(st2.tip_height, 1);
+        assert_eq!(st2.total_supply, 50);
     }
 }
