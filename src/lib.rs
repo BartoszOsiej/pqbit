@@ -251,23 +251,52 @@ mod tests {
         let kp = generate_pq_keypair(SigAlgo::SlhDsaSha2_128s).expect("keygen");
         let msg = b"pqbit day-one SLH-DSA output";
         let sig = sign_pq(SigAlgo::SlhDsaSha2_128s, &kp.secret_key.bytes, msg).expect("sign");
-        assert_eq!(kp.public_key.bytes.len(), bitcoinpqc::public_key_size(Algorithm::SLH_DSA_SHA2_128S));
-        assert_eq!(sig.len(), bitcoinpqc::signature_size(Algorithm::SLH_DSA_SHA2_128S));
-        assert_eq!(algo_for_pubkey(&kp.public_key.bytes), Some(SigAlgo::SlhDsaSha2_128s));
+        assert_eq!(
+            kp.public_key.bytes.len(),
+            bitcoinpqc::public_key_size(Algorithm::SLH_DSA_SHA2_128S)
+        );
+        assert_eq!(
+            sig.len(),
+            bitcoinpqc::signature_size(Algorithm::SLH_DSA_SHA2_128S)
+        );
+        assert_eq!(
+            algo_for_pubkey(&kp.public_key.bytes),
+            Some(SigAlgo::SlhDsaSha2_128s)
+        );
         assert_eq!(algo_for_sig_len(sig.len()), Some(SigAlgo::SlhDsaSha2_128s));
-        assert!(verify_pq(SigAlgo::SlhDsaSha2_128s, &kp.public_key.bytes, msg, &sig).expect("verify"));
-        assert!(!verify_pq(SigAlgo::SlhDsaSha2_128s, &kp.public_key.bytes, b"tampered", &sig).expect("verify"));
+        assert!(
+            verify_pq(SigAlgo::SlhDsaSha2_128s, &kp.public_key.bytes, msg, &sig).expect("verify")
+        );
+        assert!(!verify_pq(
+            SigAlgo::SlhDsaSha2_128s,
+            &kp.public_key.bytes,
+            b"tampered",
+            &sig
+        )
+        .expect("verify"));
     }
 
     #[test]
     fn output_type_discrimination_is_unambiguous() {
         let ml = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let slh = generate_pq_keypair(SigAlgo::SlhDsaSha2_128s).unwrap();
-        assert_eq!(algo_for_pubkey(&ml.public_key.bytes), Some(SigAlgo::MlDsa44));
-        assert_eq!(algo_for_pubkey(&slh.public_key.bytes), Some(SigAlgo::SlhDsaSha2_128s));
+        assert_eq!(
+            algo_for_pubkey(&ml.public_key.bytes),
+            Some(SigAlgo::MlDsa44)
+        );
+        assert_eq!(
+            algo_for_pubkey(&slh.public_key.bytes),
+            Some(SigAlgo::SlhDsaSha2_128s)
+        );
         assert_eq!(algo_for_pubkey(&[0u8; 33]), None);
-        assert_eq!(algo_for_sig_len(ML_DSA_44_SIG_BYTES), Some(SigAlgo::MlDsa44));
-        assert_eq!(algo_for_sig_len(SLH_DSA_SHA2_128S_SIG_BYTES), Some(SigAlgo::SlhDsaSha2_128s));
+        assert_eq!(
+            algo_for_sig_len(ML_DSA_44_SIG_BYTES),
+            Some(SigAlgo::MlDsa44)
+        );
+        assert_eq!(
+            algo_for_sig_len(SLH_DSA_SHA2_128S_SIG_BYTES),
+            Some(SigAlgo::SlhDsaSha2_128s)
+        );
         assert_eq!(algo_for_sig_len(64), None);
     }
 
@@ -300,9 +329,20 @@ mod tests {
         });
         let sighash = tx.sighash();
         let commitment = tx.tx_commitment();
-        assert_eq!(tx.encode().len(), tx.sighash_preimage().len() + 4 + ML_DSA_44_SIG_BYTES);
+        assert_eq!(
+            tx.encode().len(),
+            tx.sighash_preimage().len() + 4 + ML_DSA_44_SIG_BYTES
+        );
         tx.inputs[0].signature[0] ^= 1;
-        assert_eq!(tx.sighash(), sighash, "outpoint txid stays malleability-resistant");
-        assert_ne!(tx.tx_commitment(), commitment, "witness bytes are committed");
+        assert_eq!(
+            tx.sighash(),
+            sighash,
+            "outpoint txid stays malleability-resistant"
+        );
+        assert_ne!(
+            tx.tx_commitment(),
+            commitment,
+            "witness bytes are committed"
+        );
     }
 }

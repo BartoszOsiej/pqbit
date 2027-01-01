@@ -108,10 +108,7 @@ impl BlockStore {
             return false;
         }
         if self.stashed_count() >= self.cap {
-            let oldest = self
-                .hashes
-                .iter()
-                .position(|h| !self.canonical.contains(h));
+            let oldest = self.hashes.iter().position(|h| !self.canonical.contains(h));
             let Some(pos) = oldest else {
                 return false; // all retained blocks are canonical
             };
@@ -193,10 +190,7 @@ impl BlockStore {
             self.canonical.insert(h.clone());
         }
         while self.stashed_count() > self.cap {
-            let oldest = self
-                .hashes
-                .iter()
-                .position(|h| !self.canonical.contains(h));
+            let oldest = self.hashes.iter().position(|h| !self.canonical.contains(h));
             let Some(pos) = oldest else { break };
             self.blocks.remove(pos);
             self.hashes.remove(pos);
@@ -284,7 +278,10 @@ mod tests {
             assert!(store.contains(&b.hash()), "canonical block evicted");
         }
         assert!(store.contains(&siblings[5].hash()), "newest sibling kept");
-        assert!(!store.contains(&siblings[0].hash()), "oldest sibling evicted");
+        assert!(
+            !store.contains(&siblings[0].hash()),
+            "oldest sibling evicted"
+        );
     }
 
     #[test]
@@ -307,7 +304,10 @@ mod tests {
         for b in &new {
             assert!(store.contains(&b.hash()), "canonical block evicted");
         }
-        assert!(!store.contains(&old[0].hash()), "oldest non-canonical pruned");
+        assert!(
+            !store.contains(&old[0].hash()),
+            "oldest non-canonical pruned"
+        );
         assert!(store.contains(&old[2].hash()), "newest disconnected kept");
     }
 

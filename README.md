@@ -17,8 +17,9 @@
 
 Part of [Hartwell Labs](https://bartoszosiej.github.io/) · Founder: Bartosz Osiej
 
-[![Rust](https://img.shields.io/badge/Rust-1.97+-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.99.1-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![CI](https://github.com/BartoszOsiej/pqbit/actions/workflows/ci.yml/badge.svg)](https://github.com/BartoszOsiej/pqbit/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/BartoszOsiej/pqbit/actions/workflows/codeql.yml/badge.svg)](https://github.com/BartoszOsiej/pqbit/actions/workflows/codeql.yml)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-88%20passing-brightgreen?style=flat-square)](#verification)
 

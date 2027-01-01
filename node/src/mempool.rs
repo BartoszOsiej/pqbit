@@ -122,10 +122,7 @@ impl Mempool {
                 .outputs
                 .get(key.1 as usize)
                 .expect("parent output index");
-            overlay.insert(
-                key.clone(),
-                (out.value, out.pubkey.clone()),
-            );
+            overlay.insert(key.clone(), (out.value, out.pubkey.clone()));
             if parents.insert(parent_id.clone()) {
                 depth = depth.max(
                     self.depth
@@ -569,20 +566,14 @@ mod tests {
         t.extend_from_slice(&1u32.to_le_bytes()); // version
         t.extend_from_slice(&0u32.to_le_bytes()); // locktime
         t.extend_from_slice(&(MAX_MSG as u32).to_le_bytes()); // nin
-        assert!(matches!(
-            decode_tx(&t),
-            Err(NetError::Truncated)
-        ));
+        assert!(matches!(decode_tx(&t), Err(NetError::Truncated)));
 
         let mut t = Vec::new();
         t.extend_from_slice(&1u32.to_le_bytes()); // version
         t.extend_from_slice(&0u32.to_le_bytes()); // locktime
         t.extend_from_slice(&0u32.to_le_bytes()); // nin
         t.extend_from_slice(&(MAX_MSG as u32).to_le_bytes()); // nout
-        assert!(matches!(
-            decode_tx(&t),
-            Err(NetError::Truncated)
-        ));
+        assert!(matches!(decode_tx(&t), Err(NetError::Truncated)));
     }
 
     /// Mine one real block paying `kp`, return (state, block).
@@ -821,7 +812,8 @@ mod tests {
         };
         assert!(block_weight(&blk) <= crate::chain::MAX_BLOCK_WEIGHT);
         let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
-        st.apply_block(&mined, REWARD).expect("assembled block is consensus-valid");
+        st.apply_block(&mined, REWARD)
+            .expect("assembled block is consensus-valid");
         assert_eq!(st.total_supply, 3 * REWARD + 11);
     }
 
@@ -1038,7 +1030,10 @@ mod tests {
         assert!(pool.txs.contains_key(&p), "parent survives eviction");
         assert!(pool.txs.contains_key(&c), "child survives eviction");
         assert!(pool.txs.contains_key(&g), "grandchild admitted");
-        assert!(!pool.txs.contains_key(&victim), "oldest non-ancestor evicted");
+        assert!(
+            !pool.txs.contains_key(&victim),
+            "oldest non-ancestor evicted"
+        );
         // The packaged block sees parent, child, grandchild in order.
         let body = pool.block_package(&st, &kp.public_key.bytes, REWARD);
         assert_eq!(body.len(), 4);

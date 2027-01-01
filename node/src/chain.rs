@@ -126,12 +126,12 @@ pub fn is_canonical_coinbase(tx: &Transaction, height: u64) -> bool {
 /// well-formed PQ key or the funds would be permanently unspendable.
 #[allow(unused_imports)]
 pub use pqbit_core::ML_DSA_44_PK_BYTES;
-/// SLH-DSA-SHA2-128s verifying key size in bytes (FIPS 205).
-#[allow(unused_imports)]
-pub use pqbit_core::SLH_DSA_SHA2_128S_PK_BYTES;
 /// ML-DSA-44 signature size in bytes (FIPS 204) — 37.8x a 64-byte Schnorr sig.
 #[allow(unused_imports)]
 pub use pqbit_core::ML_DSA_44_SIG_BYTES;
+/// SLH-DSA-SHA2-128s verifying key size in bytes (FIPS 205).
+#[allow(unused_imports)]
+pub use pqbit_core::SLH_DSA_SHA2_128S_PK_BYTES;
 /// Schnorr / ECDSA signature size for comparison (not supported by pqbit).
 #[allow(dead_code)]
 pub const LEGACY_SIG_BYTES: usize = 64;
@@ -199,10 +199,14 @@ impl std::fmt::Display for NodeError {
             NodeError::BadSignature => "PQ signature invalid",
             NodeError::DoubleSpend => "UTXO spent twice or output collides",
             NodeError::UnknownUtxo => "input references unknown UTXO",
-            NodeError::BadPubKey => "output pubkey is not a supported PQ key (ML-DSA-44 or SLH-DSA-SHA2-128s)",
+            NodeError::BadPubKey => {
+                "output pubkey is not a supported PQ key (ML-DSA-44 or SLH-DSA-SHA2-128s)"
+            }
             NodeError::TooHeavy => "tx or block exceeds PQ weight budget",
             NodeError::BadCoinbase => "coinbase is not canonical for this height",
-            NodeError::BadTimestamp => "block timestamp outside future skew / median-time-past bounds",
+            NodeError::BadTimestamp => {
+                "block timestamp outside future skew / median-time-past bounds"
+            }
         };
         f.write_str(s)
     }
@@ -328,8 +332,7 @@ impl ChainState {
                 .collect();
             ts.sort_unstable();
             let mtp = ts[ts.len() / 2];
-            if block.timestamp < mtp || block.timestamp > mtp.saturating_add(MAX_FUTURE_SKEW_SECS)
-            {
+            if block.timestamp < mtp || block.timestamp > mtp.saturating_add(MAX_FUTURE_SKEW_SECS) {
                 return Err(NodeError::BadTimestamp);
             }
         }
@@ -570,8 +573,7 @@ impl ChainState {
     pub fn apply_tx_to_utxos(&mut self, tx: &Transaction) -> Result<u64, NodeError> {
         let fee = self.validate_spend(tx)?;
         for txin in &tx.inputs {
-            self.utxos
-                .remove(&(hex::encode(txin.prev_txid), txin.vout));
+            self.utxos.remove(&(hex::encode(txin.prev_txid), txin.vout));
         }
         let txid = hex::encode(tx.sighash());
         for (i, out) in tx.outputs.iter().enumerate() {
@@ -648,9 +650,7 @@ fn validate_tx_io(
         if !ok {
             return Err(NodeError::BadSignature);
         }
-        input_sum = input_sum
-            .checked_add(value)
-            .ok_or(NodeError::Overspend)?;
+        input_sum = input_sum.checked_add(value).ok_or(NodeError::Overspend)?;
     }
     let mut output_sum = 0u64;
     for out in &tx.outputs {
@@ -1140,11 +1140,7 @@ mod tests {
             height: 2,
             prev_hash: st.tip_hash.clone(),
             timestamp: 1_700_000_100,
-            transactions: vec![
-                coinbase(a.public_key.bytes.clone(), 50, 2),
-                spend,
-                bad,
-            ],
+            transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 2), spend, bad],
             nonce: 0,
         };
         let blk2 = mine_block(blk2, D, 10_000_000).unwrap();
@@ -1159,15 +1155,7 @@ mod tests {
         let mut st = ChainState::new(D);
         let mut blk = mine_next(&st, vec![0xAB; 10], 50);
         // re-mine after shrinking payload so PoW stays valid
-        blk = mine_block(
-            Block {
-                nonce: 0,
-                ..blk
-            },
-            D,
-            10_000_000,
-        )
-        .unwrap();
+        blk = mine_block(Block { nonce: 0, ..blk }, D, 10_000_000).unwrap();
         assert_eq!(st.apply_block(&blk, 50), Err(NodeError::BadPubKey));
         assert_eq!(st.tip_height, 0);
         assert!(st.utxos.is_empty());
@@ -1327,7 +1315,7 @@ mod tests {
             .public_key
             .bytes;
         let a = coinbase_chain(8, 0, &pk, 50); // canonical chain A
-        // Rival branch B shares block 1 with A, then diverges from height 2.
+                                               // Rival branch B shares block 1 with A, then diverges from height 2.
         let mut b = vec![a[0].clone()];
         let mut st_b = reference_state(&b, 50);
         for h in 2..=10 {
@@ -1462,8 +1450,12 @@ mod tests {
             }],
             locktime: 0,
         };
-        spend.inputs[0].signature =
-            sign_pq(SigAlgo::SlhDsaSha2_128s, &slh.secret_key.bytes, &spend.sighash()).unwrap();
+        spend.inputs[0].signature = sign_pq(
+            SigAlgo::SlhDsaSha2_128s,
+            &slh.secret_key.bytes,
+            &spend.sighash(),
+        )
+        .unwrap();
         assert_eq!(
             spend.inputs[0].signature.len(),
             pqbit_core::SLH_DSA_SHA2_128S_SIG_BYTES
@@ -1517,12 +1509,8 @@ mod tests {
             inputs: vec![TxIn {
                 prev_txid: cb_ml.transactions[0].sighash(),
                 vout: 0,
-                signature: sign_pq(
-                    SigAlgo::SlhDsaSha2_128s,
-                    &slh.secret_key.bytes,
-                    &[0u8; 32],
-                )
-                .unwrap(),
+                signature: sign_pq(SigAlgo::SlhDsaSha2_128s, &slh.secret_key.bytes, &[0u8; 32])
+                    .unwrap(),
             }],
             outputs: vec![TxOut {
                 value: 50,
@@ -1530,8 +1518,12 @@ mod tests {
             }],
             locktime: 0,
         };
-        spend.inputs[0].signature =
-            sign_pq(SigAlgo::SlhDsaSha2_128s, &slh.secret_key.bytes, &spend.sighash()).unwrap();
+        spend.inputs[0].signature = sign_pq(
+            SigAlgo::SlhDsaSha2_128s,
+            &slh.secret_key.bytes,
+            &spend.sighash(),
+        )
+        .unwrap();
         assert_eq!(st.validate_spend(&spend), Err(NodeError::BadSignature));
 
         // Case B: UTXO commits SLH-DSA key, attacker signs with ML-DSA key.
@@ -1713,10 +1705,7 @@ mod tests {
                 height: 2,
                 prev_hash: st.tip_hash.clone(),
                 timestamp: 1_700_000_001,
-                transactions: vec![
-                    coinbase(a.public_key.bytes.clone(), 60, 2),
-                    spend.clone(),
-                ],
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 60, 2), spend.clone()],
                 nonce: 0,
             },
             D,
@@ -1736,10 +1725,7 @@ mod tests {
                 height: 2,
                 prev_hash: st2.tip_hash.clone(),
                 timestamp: 1_700_000_001,
-                transactions: vec![
-                    coinbase(a.public_key.bytes.clone(), 61, 2),
-                    spend,
-                ],
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 61, 2), spend],
                 nonce: 0,
             },
             D,
@@ -1865,11 +1851,7 @@ mod tests {
                 height: st.tip_height + 1,
                 prev_hash: st.tip_hash.clone(),
                 timestamp: now - 3600,
-                transactions: vec![coinbase(
-                    a.public_key.bytes.clone(),
-                    50,
-                    st.tip_height + 1,
-                )],
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, st.tip_height + 1)],
                 nonce: 0,
             },
             D,
@@ -1883,11 +1865,7 @@ mod tests {
                 height: st.tip_height + 1,
                 prev_hash: st.tip_hash.clone(),
                 timestamp: now - 3600 + (MTP_WINDOW as u64 + 1) * 60,
-                transactions: vec![coinbase(
-                    a.public_key.bytes.clone(),
-                    50,
-                    st.tip_height + 1,
-                )],
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, st.tip_height + 1)],
                 nonce: 0,
             },
             D,
@@ -2017,10 +1995,7 @@ mod tests {
         );
         // Swapping witness bytes invalidates PoW outright; even if an attacker
         // re-mines that forged block, consensus still rejects the signature.
-        assert_eq!(
-            st.clone().apply_block(&swapped, 50),
-            Err(NodeError::BadPoW)
-        );
+        assert_eq!(st.clone().apply_block(&swapped, 50), Err(NodeError::BadPoW));
         let forged = mine_block(swapped, D, 1_000_000).unwrap();
         assert_eq!(
             st.clone().apply_block(&forged, 50),

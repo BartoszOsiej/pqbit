@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: build + publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      # Never publish a binary that has not passed the full test suite.
+      - run: cargo test --locked --release --all-targets
+      - run: cargo build --locked --release --bin pqbit-node
+      - name: Checksums
+        run: |
+          cd target/release
+          sha256sum pqbit-node > pqbit-node.sha256
+          cat pqbit-node.sha256
+      - uses: softprops/action-gh-release@9f4e577e47828b3cac2364788467c2c2707c8762 # v3.1.1
+        with:
+          files: |
+            target/release/pqbit-node
+            target/release/pqbit-node.sha256
+          generate_release_notes: true

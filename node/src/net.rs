@@ -1371,7 +1371,12 @@ pub fn mine_one(state: &NodeState, max_nonce: u64) -> Result<Block, NetError> {
             &state.miner_key,
             state.reward,
         );
-        (chain.tip_height, chain.tip_hash.clone(), chain.difficulty, txs)
+        (
+            chain.tip_height,
+            chain.tip_hash.clone(),
+            chain.difficulty,
+            txs,
+        )
     };
     let blk = Block {
         height: tip_height + 1,
@@ -1597,7 +1602,9 @@ mod tests {
         assert!(b.len() < MAX_BLOCKS_PER_MSG);
         assert!(b.len() > 1);
         assert!(encode_blocks(&b).len() <= MAX_BLOCKS_BATCH_BYTES);
-        assert!(encode_blocks(&b).len() + encode_block(&fat[b.len()]).len() > MAX_BLOCKS_BATCH_BYTES);
+        assert!(
+            encode_blocks(&b).len() + encode_block(&fat[b.len()]).len() > MAX_BLOCKS_BATCH_BYTES
+        );
     }
 
     #[test]
@@ -1792,7 +1799,10 @@ mod tests {
         assert!(!book.merge("0.0.0.0:18444", 1));
         assert!(!book.merge("[::]:18444", 1));
         assert!(!book.merge("1.2.3.4:0", 1));
-        assert!(!book.merge("[0:0:0:0:0:0:0:1]:18444", 1), "non-canonical IPv6");
+        assert!(
+            !book.merge("[0:0:0:0:0:0:0:1]:18444", 1),
+            "non-canonical IPv6"
+        );
         assert!(book.merge("[::1]:18445", 2), "canonical IPv6 accepted");
         assert_eq!(book.len(), 2);
         assert!(book.addrs().contains(&"1.2.3.4:1".to_string()));
@@ -1948,8 +1958,8 @@ mod tests {
         dial(&addr, true); // 1 ok
         dial(&addr, true); // 2 ok
                            // 3rd: connect succeeds (kernel), but no handshake reply ever comes.
-        // handle_conn drops the socket before reading, so the write can race
-        // with the RST; either way no handshake reply may arrive.
+                           // handle_conn drops the socket before reading, so the write can race
+                           // with the RST; either way no handshake reply may arrive.
         let mut c = TcpStream::connect(&addr).expect("dial");
         let _ = write_message(&mut c, MSG_HANDSHAKE, &encode_handshake(MAGIC, VERSION, 0));
         let res = read_message(&mut c);
@@ -2382,7 +2392,10 @@ mod tests {
 
         // No PoW: rejected before touching the store.
         let junk = fake_block(1, "deadbeef");
-        assert!(matches!(n.apply_incoming(&junk), Err(NetError::BadBlock(_))));
+        assert!(matches!(
+            n.apply_incoming(&junk),
+            Err(NetError::BadBlock(_))
+        ));
         assert_eq!(n.blocks.lock().unwrap().len(), 1);
 
         // Valid-PoW siblings still cannot grow the store past MAX_FORK_BLOCKS.
@@ -2426,16 +2439,36 @@ mod tests {
 
         // Canonical chain A: b1 <- b2a
         let mut st = ChainState::new(D);
-        let b1 = mine(1, String::new(), 1_700_000_000, vec![coinbase(pk.clone(), REWARD, 1)]);
+        let b1 = mine(
+            1,
+            String::new(),
+            1_700_000_000,
+            vec![coinbase(pk.clone(), REWARD, 1)],
+        );
         st.apply_block(&b1, REWARD).unwrap();
-        let b2a = mine(2, b1.hash(), 1_700_000_001, vec![coinbase(pk.clone(), REWARD, 2)]);
+        let b2a = mine(
+            2,
+            b1.hash(),
+            1_700_000_001,
+            vec![coinbase(pk.clone(), REWARD, 2)],
+        );
         st.apply_block(&b2a, REWARD).unwrap();
         let n = node_with(st, vec![b1.clone(), b2a.clone()], "10.0.0.24:18444");
 
         // Rival branch 1 <- b2b <- b3 (longer) wins a reorg.
-        let b2b = mine(2, b1.hash(), 1_700_000_002, vec![coinbase(pk.clone(), REWARD, 2)]);
+        let b2b = mine(
+            2,
+            b1.hash(),
+            1_700_000_002,
+            vec![coinbase(pk.clone(), REWARD, 2)],
+        );
         n.apply_incoming(&b2b).expect("stash sibling 2B");
-        let b3 = mine(3, b2b.hash(), 1_700_000_003, vec![coinbase(pk.clone(), REWARD, 3)]);
+        let b3 = mine(
+            3,
+            b2b.hash(),
+            1_700_000_003,
+            vec![coinbase(pk.clone(), REWARD, 3)],
+        );
         n.apply_incoming(&b3).expect("reorg to 2B/3");
         assert_eq!(n.best_height(), 3);
 
@@ -2469,10 +2502,18 @@ mod tests {
 
         // Extend the winning branch: triggers apply_incoming with 0 disconnected
         // canonical blocks. v2 only returns txs from disconnected blocks.
-        let b4 = mine(4, b3.hash(), 1_700_000_005, vec![coinbase(pk.clone(), REWARD, 4)]);
+        let b4 = mine(
+            4,
+            b3.hash(),
+            1_700_000_005,
+            vec![coinbase(pk.clone(), REWARD, 4)],
+        );
         n.apply_incoming(&b4).expect("extend winning branch");
         assert_eq!(n.best_height(), 4);
-        assert!(n.pool.lock().unwrap().is_empty(), "stashed tx leaked into mempool");
+        assert!(
+            n.pool.lock().unwrap().is_empty(),
+            "stashed tx leaked into mempool"
+        );
         {
             let store = n.blocks.lock().unwrap();
             assert!(store.contains(&b3c.hash()), "competing fork must survive");
@@ -2519,7 +2560,11 @@ mod tests {
         };
         spend.inputs[0].signature =
             sign_pq(SigAlgo::MlDsa44, &kp.secret_key.bytes, &spend.sighash()).unwrap();
-        n.pool.lock().unwrap().accept(&spend, &n.chain.lock().unwrap()).unwrap();
+        n.pool
+            .lock()
+            .unwrap()
+            .accept(&spend, &n.chain.lock().unwrap())
+            .unwrap();
 
         let mined = mine_one(&n, 2_000_000).expect("mine fee block");
         assert_eq!(mined.transactions.len(), 2);

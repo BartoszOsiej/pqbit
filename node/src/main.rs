@@ -375,8 +375,8 @@ key signs spends. Re-run with --write to store as files."
             tx.inputs[0].signature = sign_pq(algo, &sk_bytes, &tx.sighash()).expect("sign");
 
             // self-check before writing: the spend must verify against our own pk
-            let ok = verify_pq(algo, &pk_bytes, &tx.sighash(), &tx.inputs[0].signature)
-                .unwrap_or(false);
+            let ok =
+                verify_pq(algo, &pk_bytes, &tx.sighash(), &tx.inputs[0].signature).unwrap_or(false);
             if !ok {
                 eprintln!("ERROR: signed tx failed self-verification against {pk} — aborting");
                 std::process::exit(1);
@@ -563,10 +563,9 @@ key signs spends. Re-run with --write to store as files."
                 None => None,
             };
             let chain_log = std::sync::Arc::new(std::sync::Mutex::new(log_opt));
-            let store: std::sync::Arc<std::sync::Mutex<store::BlockStore>> =
-                std::sync::Arc::new(std::sync::Mutex::new(
-                    store::BlockStore::from_canonical(loaded_blocks),
-                ));
+            let store: std::sync::Arc<std::sync::Mutex<store::BlockStore>> = std::sync::Arc::new(
+                std::sync::Mutex::new(store::BlockStore::from_canonical(loaded_blocks)),
+            );
             for i in 1..=blocks {
                 let blk = chain::Block {
                     height: st.tip_height + 1,
@@ -582,16 +581,12 @@ key signs spends. Re-run with --write to store as files."
                     )],
                     nonce: 0,
                 };
-                let mined = chain::mine_block(blk, st.difficulty, 200_000_000).expect("mining budget");
+                let mined =
+                    chain::mine_block(blk, st.difficulty, 200_000_000).expect("mining budget");
                 st.apply_block(&mined, reward).expect("valid block");
                 store.lock().expect("store").push_canonical(mined.clone());
-                if let Some(log) = chain_log
-                    .lock()
-                    .expect("log poisoned")
-                    .as_mut()
-                {
-                    log.append(&mined)
-                        .expect("append block to chain log");
+                if let Some(log) = chain_log.lock().expect("log poisoned").as_mut() {
+                    log.append(&mined).expect("append block to chain log");
                 }
                 println!(
                     "  block {i:>3}  tip={}…  supply={}",
