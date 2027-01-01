@@ -1256,7 +1256,10 @@ pub fn gossip_round(peer: &str, state: &NodeState) -> Result<GossipRound, NetErr
     // admission; duplicates/conflicts are normal noise, not errors)
     let ours_payload = {
         let pool = state.pool.lock().expect("pool poisoned");
-        Mempool::encode_all(&pool.txs())
+        // Bound the broadcast like GETMEMPOOL replies: a full pool of large
+        // PQ transactions exceeds MAX_MSG, and an oversized MSG_TX made every
+        // gossip round fail before the mempool pull could run.
+        mempool_batch(&pool, MAX_MSG - 5)
     };
     write_message(&mut s, MSG_TX, &ours_payload)?;
     write_message(&mut s, MSG_GETMEMPOOL, &[])?;
@@ -1623,6 +1626,73 @@ mod tests {
             write_message(&mut std::io::sink(), MSG_MEMPOOL, &big),
             Err(NetError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn gossip_tx_broadcast_is_frame_budgeted() {
+        // 76 fat PQ spends exceed MAX_MSG when encoded as one TX payload.
+        // gossip_round must still complete (bounded broadcast) instead of
+        // failing at write_message before the mempool pull.
+        use pqbit_core::{sign_pq, TxIn};
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        let mut blocks = Vec::new();
+        for h in 1..=76u64 {
+            let blk = mine_block(
+                Block {
+                    height: h,
+                    prev_hash: st.tip_hash.clone(),
+                    timestamp: 1_700_000_000 + h,
+                    transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, h)],
+                    nonce: 0,
+                },
+                D,
+                1_000_000,
+            )
+            .unwrap();
+            st.apply_block(&blk, REWARD).unwrap();
+            blocks.push(blk);
+        }
+        let mut pool = Mempool::new();
+        for blk in &blocks {
+            let txid = hex::encode(blk.transactions[0].sighash());
+            let mut tx = Transaction {
+                version: 1,
+                inputs: vec![TxIn {
+                    prev_txid: hex::decode(&txid).unwrap().try_into().unwrap(),
+                    vout: 0,
+                    signature: vec![],
+                }],
+                // 40 ML-DSA outputs pad the tx to ~55 KB (under MAX_TX_WEIGHT).
+                outputs: (0..40)
+                    .map(|_| TxOut {
+                        value: 1,
+                        pubkey: to.public_key.bytes.clone(),
+                    })
+                    .collect(),
+                locktime: 0,
+            };
+            tx.inputs[0].signature =
+                sign_pq(SigAlgo::MlDsa44, &kp.secret_key.bytes, &tx.sighash()).unwrap();
+            pool.accept(&tx, &st).unwrap();
+        }
+        assert_eq!(pool.len(), 76);
+        assert!(
+            Mempool::encode_all(&pool.txs()).len() > MAX_MSG,
+            "fixture must exceed one frame unbounded"
+        );
+        let tip_a = st.tip_hash.clone();
+        let a = node_with(st, blocks, "10.0.0.21:18444");
+        *a.pool.lock().unwrap() = pool;
+        let b = node_with(ChainState::new(D), Vec::new(), "10.0.0.22:18444");
+        let addr_b = spawn_server(b.clone());
+
+        let r = gossip_round(&addr_b, &a).expect("bounded tx broadcast round");
+        assert_eq!(r.pushed, 76);
+        assert_eq!(b.best_height(), 76);
+        assert_eq!(b.chain.lock().unwrap().tip_hash, tip_a);
+        assert!(b.pool.lock().unwrap().len() > 0, "bounded batch relayed");
     }
 
     #[test]

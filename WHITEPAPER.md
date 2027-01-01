@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (80/80 tests) and inspecting the code.
+> running `cargo test --release` (81/81 tests) and inspecting the code.
 
 ---
 
@@ -263,7 +263,9 @@ mining node and its P2P threads.
   byte-budgeted via `mempool_batch` (<= `MAX_MSG - 5`), and `write_message`
   rejects oversized payloads *before* copying them, so a single GETMEMPOOL
   request cannot trigger a 100+ MiB scratch allocation when the pool holds
-  4,096 PQ transactions.
+  4,096 PQ transactions. The periodic `MSG_TX` mempool broadcast in
+  `gossip_round` uses the same byte-budgeted batch, so a large pool cannot
+  make every gossip round fail at the frame cap.
 - **Mempool:** bounded at 4,096 txs (FIFO eviction), exact-txid and
   conflicting-prevout protection, read-only PQ signature validation before
   admission. Chained spends of unconfirmed parents are admitted using
