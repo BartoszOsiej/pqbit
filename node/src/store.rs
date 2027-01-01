@@ -183,11 +183,24 @@ impl BlockStore {
     }
 
     /// Update canonical membership after a reorg without discarding stashed
-    /// competing branches.
+    /// competing branches. A disconnected old branch becomes non-canonical,
+    /// so re-enforce the stash cap (evict oldest non-canonical blocks) after
+    /// the membership switches — otherwise every deep reorg would grow the
+    /// stash without bound.
     pub fn set_canonical(&mut self, hashes: &[String]) {
         self.canonical.clear();
         for h in hashes {
             self.canonical.insert(h.clone());
+        }
+        while self.stashed_count() > self.cap {
+            let oldest = self
+                .hashes
+                .iter()
+                .position(|h| !self.canonical.contains(h));
+            let Some(pos) = oldest else { break };
+            self.blocks.remove(pos);
+            self.hashes.remove(pos);
+            self.rebuild_index();
         }
     }
 
@@ -272,6 +285,30 @@ mod tests {
         }
         assert!(store.contains(&siblings[5].hash()), "newest sibling kept");
         assert!(!store.contains(&siblings[0].hash()), "oldest sibling evicted");
+    }
+
+    #[test]
+    fn reorg_enforces_stash_cap_on_disconnected_branch() {
+        let old = fake_chain(3, 0);
+        let new = fake_chain(2, 50_000);
+        let mut store = BlockStore::with_cap(2);
+        for b in &old {
+            store.push_canonical(b.clone());
+        }
+        for b in &new {
+            store.insert(b.clone());
+        }
+        let new_hashes: Vec<String> = new.iter().map(|b| b.hash()).collect();
+        store.set_canonical(&new_hashes);
+        // Both new blocks stay canonical; the 3 disconnected old blocks
+        // become non-canonical, so the oldest one is pruned to respect cap 2.
+        assert_eq!(store.stashed_count(), 2);
+        assert_eq!(store.canonical_hashes(&new[1].hash()).unwrap().len(), 2);
+        for b in &new {
+            assert!(store.contains(&b.hash()), "canonical block evicted");
+        }
+        assert!(!store.contains(&old[0].hash()), "oldest non-canonical pruned");
+        assert!(store.contains(&old[2].hash()), "newest disconnected kept");
     }
 
     #[test]

@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (83/83 tests) and inspecting the code.
+> running `cargo test --release` (84/84 tests) and inspecting the code.
 
 ---
 
@@ -32,7 +32,7 @@ ML-DSA-44 signature is 2,420 B versus 64 B for Schnorr — and the whole node is
 an exercise in paying that cost honestly rather than hiding it behind marketing.
 
 This document describes the engineering actually implemented in the testnet
-node, including ten real bugs found and fixed during development, the
+node, including fifteen real bugs found and fixed during development, the
 cryptographic and wire format decisions, and the limits of the current design.
 
 ## 2. Cryptographic primitives
@@ -197,8 +197,11 @@ Reorg v2 replaces this with:
 
 - `BlockStore` (`node/src/store.rs`): cached block hashes, an O(1)
   `HashMap<String, usize>` hash index, canonical membership tracking, and a cap
-  of 512 **non-canonical** stashed blocks with oldest-sibling eviction. Canonical
-  blocks are never evicted, so chain growth never disables stashing.
+  of 512 **non-canonical** stashed blocks with oldest-sibling eviction. The cap
+  is re-enforced after a reorg (`set_canonical`), since the disconnected old
+  branch becomes non-canonical; otherwise repeated deep reorgs would grow the
+  stash without bound. Canonical blocks are never evicted, so chain growth
+  never disables stashing.
 - `UndoEntry` / `ChainState::reorg_to` (`node/src/chain.rs`): each canonical
   block stores the exact pre-block values of removed/overwritten UTXOs plus the
   keys created. A reorg rolls back only to the fork point, validates and applies
@@ -296,7 +299,7 @@ Live proof: a node mined 16 blocks including one 7-sat fee spend; final supply
 was 807 pq-sats = 800 subsidy + 7 fee, and boot replay from `chain.bin`
 reproduced the identical tip and supply.
 
-## 7. Ten real bugs found during development
+## 7. Fifteen real bugs found during development
 
 1. **Coinbase txid collision.** Height was stored in `prev_txid` but the
    signature field was empty and not committed in the sighash preimage; every
@@ -352,6 +355,33 @@ reproduced the identical tip and supply.
     `tip_height`/`tip_hash`/`total_supply` (unchanged) with no coinbase at all.
     Fixed by rejecting an empty transaction list with `BadCoinbase` before the
     delta is built.
+11. **`chain`/`pool` lock-order inversion and unserialized mining commit.**
+    Inbound TX admission, gossip mempool merge, and reorg orphan re-admission
+    locked `pool` before `chain`, while mining and the status endpoint locked
+    `chain` first — a mining node could deadlock with a peer pushing a
+transaction. `mine_one` also committed chain/store/log without the ingestion
+lock, so a concurrent reorg rewrite could drop a freshly mined block from the
+    durable log while RAM kept it. Fixed by the fixed order `chain → pool`
+    everywhere and taking `ingest` in the mining commit.
+12. **Unbounded `MSG_TX` mempool broadcast.** `gossip_round` encoded the whole
+    pool in one `MSG_TX` frame; 76 padded PQ transactions exceed `MAX_MSG`, so
+    `write_message` failed and every gossip round aborted before the mempool
+    pull. Reused the byte-budgeted `mempool_batch` for the broadcast.
+13. **FIFO eviction could drop an ancestor of the incoming transaction.**
+    Admission validated against unconfirmed parents, then evicted the oldest
+    pooled tx; if that was a parent or grandparent, the newly admitted child
+    referenced a prevout that no longer existed anywhere. Fixed by skipping
+    the transitive ancestor closure of the incoming tx during eviction.
+14. **Sync replies served stashed fork blocks.** `GETBLOCKS` and push sync
+    iterated the raw store in arrival order, including non-canonical fork
+    blocks; a stashed PoW-valid block above our tip could advance a peer's
+    sync cursor past unapplied canonical blocks. Replies now come from
+    `canonical_hashes(tip)` in height order.
+15. **Fork-stash cap not enforced across reorgs.** A reorg turns the
+    disconnected old branch into non-canonical blocks, but `set_canonical`
+    never pruned them back to `MAX_FORK_BLOCKS`; repeated deep reorgs grew the
+    stash without bound. Fixed by pruning oldest non-canonical blocks after
+    the canonical set switches.
 
 ## 8. Fair-launch constitution
 

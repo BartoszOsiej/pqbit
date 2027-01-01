@@ -1742,7 +1742,7 @@ mod tests {
         assert_eq!(r.pushed, 76);
         assert_eq!(b.best_height(), 76);
         assert_eq!(b.chain.lock().unwrap().tip_hash, tip_a);
-        assert!(b.pool.lock().unwrap().len() > 0, "bounded batch relayed");
+        assert!(!b.pool.lock().unwrap().is_empty(), "bounded batch relayed");
     }
 
     #[test]
