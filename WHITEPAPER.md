@@ -7,8 +7,9 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > **Status:** this describes a working **testnet node in Rust**, not a launched
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); several policy constants
-> are explicitly undecided. The PoW function is settled on SHA-256d (§4).
-> Everything below is verifiable by running `cargo test --release` (85/85 tests)
+> are explicitly undecided. The PoW function is settled on SHA-256d, the target
+> block interval on 5 minutes, and the weight budget constants are final (§4).
+> Everything below is verifiable by running `cargo test --release` (87/87 tests)
 > and inspecting the code.
 
 ---
@@ -134,8 +135,18 @@ unapplied canonical blocks.
    Before the window fills, a node-local `timestamp <= wall_now + 7200` policy
    check guards the bootstrap against far-future timestamps poisoning the
    median; that guard is local policy, not a consensus rule. See §7.9.
-3. **Weight budget (draft):** 1 WU = 1 encoded wire byte, no witness discount.
-   `MAX_TX_WEIGHT = 64_000`, `MAX_BLOCK_WEIGHT = 1_000_000`.
+2c. **Difficulty retarget:** after every 144 blocks (12 h at 5 min), the next
+   difficulty comes from the last 144 canonical timestamps. The 143-interval
+   span is clamped to 1/4..4× its 5-minute target (143 × 300 = 42,900 s); a span under
+   3/4 of target raises difficulty by one leading zero bit, a span over 4/3
+   lowers it by one, both clamped to 1..64. The retarget is deterministic from
+   block timestamps only and `UndoEntry.prev_difficulty` makes rollback across
+   a checkpoint restore the previous target. Blocks 1–144 use the genesis
+   difficulty; the node's mining loop reads the current target from chain
+   state.
+3. **Weight budget (final):** 1 WU = 1 encoded wire byte, no witness discount.
+   `MAX_TX_WEIGHT = 64_000`, `MAX_BLOCK_WEIGHT = 1_000_000`, target block
+   interval `TARGET_BLOCK_SECS = 300` (5 minutes).
 4. **Coinbase:** a block must contain at least the coinbase; first transaction
    only; **exactly one** output committing a
    valid PQ key; value `minted <= subsidy + sum(block fees)`. Extra coinbase
@@ -404,16 +415,14 @@ None of these are finalized.
 
 ## 9. Open problems
 
-1. **Block interval** (5 vs 10 minutes) and **final weight budget** — need
-   testnet latency and orphan-rate data with real ML-DSA/SLH-DSA verification.
-2. **SLH-DSA verification cost** (7,856 B signatures, hash-based verification)
+1. **SLH-DSA verification cost** (7,856 B signatures, hash-based verification)
    on constrained hardware and its effect on fee markets.
-3. **Mempool policy:** RBF, CPFP package eviction, feerate-based eviction, and
+2. **Mempool policy:** RBF, CPFP package eviction, feerate-based eviction, and
    a minimum relay feerate (chained transaction admission with bounded depth is
    implemented).
-4. **State commitments:** UTXO commitments / accumulator design to let light
+3. **State commitments:** UTXO commitments / accumulator design to let light
    clients verify state without downloading full history.
-5. **Formal review:** the core is MIT-licensed and test-covered but has **not**
+4. **Formal review:** the core is MIT-licensed and test-covered but has **not**
    been independently audited. Do not run it with real value.
 
 ## 10. Reproducing the measurements

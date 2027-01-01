@@ -1359,17 +1359,19 @@ pub fn gossiper_loop(
 /// (coinbase first). On success the pool is drained of the mined txs.
 /// Returns the mined block. This is the primitive behind `--keep-mining`:
 /// founder and everyone else mine by the same rules after genesis.
-pub fn mine_one(state: &NodeState, difficulty: u32, max_nonce: u64) -> Result<Block, NetError> {
-    // Snapshot the fee-rate-ordered template under a SHORT lock — the PoW loop
-    // itself runs lock-free so network handling is never starved by mining.
-    let (tip_height, tip_hash, txs) = {
+pub fn mine_one(state: &NodeState, max_nonce: u64) -> Result<Block, NetError> {
+    // Snapshot the fee-rate-ordered template and the current difficulty under
+    // a SHORT lock — the PoW loop itself runs lock-free so network handling is
+    // never starved by mining. Difficulty comes from the chain state so a
+    // retarget at RETARGET_INTERVAL takes effect on the next block.
+    let (tip_height, tip_hash, difficulty, txs) = {
         let chain = state.chain.lock().expect("chain poisoned");
         let txs = state.pool.lock().expect("pool poisoned").block_package(
             &chain,
             &state.miner_key,
             state.reward,
         );
-        (chain.tip_height, chain.tip_hash.clone(), txs)
+        (chain.tip_height, chain.tip_hash.clone(), chain.difficulty, txs)
     };
     let blk = Block {
         height: tip_height + 1,
@@ -1518,7 +1520,7 @@ mod tests {
                 )],
                 nonce: 0,
             };
-            let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
+            let mined = crate::chain::mine_block(blk, st.difficulty, 2_000_000).expect("mine");
             st.apply_block(&mined, REWARD).expect("apply");
             blocks.push(mined);
         }
@@ -2232,7 +2234,7 @@ mod tests {
             .accept(&tx, &n.chain.lock().unwrap())
             .expect("pool");
 
-        let blk = mine_one(&n, D, 2_000_000).expect("mine_one");
+        let blk = mine_one(&n, 2_000_000).expect("mine_one");
         assert_eq!(blk.transactions.len(), 2, "coinbase + pooled spend");
         assert_eq!(n.best_height(), 2);
         assert!(
@@ -2519,7 +2521,7 @@ mod tests {
             sign_pq(SigAlgo::MlDsa44, &kp.secret_key.bytes, &spend.sighash()).unwrap();
         n.pool.lock().unwrap().accept(&spend, &n.chain.lock().unwrap()).unwrap();
 
-        let mined = mine_one(&n, D, 2_000_000).expect("mine fee block");
+        let mined = mine_one(&n, 2_000_000).expect("mine fee block");
         assert_eq!(mined.transactions.len(), 2);
         assert_eq!(mined.transactions[0].outputs[0].value, REWARD + 7);
         assert_eq!(mined.transactions[1].sighash(), spend.sighash());

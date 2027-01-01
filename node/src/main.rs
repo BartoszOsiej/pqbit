@@ -582,7 +582,7 @@ key signs spends. Re-run with --write to store as files."
                     )],
                     nonce: 0,
                 };
-                let mined = chain::mine_block(blk, difficulty, 200_000_000).expect("mining budget");
+                let mined = chain::mine_block(blk, st.difficulty, 200_000_000).expect("mining budget");
                 st.apply_block(&mined, reward).expect("valid block");
                 store.lock().expect("store").push_canonical(mined.clone());
                 if let Some(log) = chain_log
@@ -651,7 +651,7 @@ key signs spends. Re-run with --write to store as files."
                 println!("  mining    : continuous (packs mempool txs, reward to our key)");
                 let m = state.clone();
                 std::thread::spawn(move || loop {
-                    match net::mine_one(&m, difficulty, 200_000_000) {
+                    match net::mine_one(&m, 200_000_000) {
                         Ok(b) => {
                             eprintln!(
                                 "pqbit-mine: block {}  txs={}  tip={}…",

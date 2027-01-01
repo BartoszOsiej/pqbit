@@ -145,6 +145,14 @@ pub const MAX_BLOCK_WEIGHT: usize = 1_000_000;
 /// Per-transaction weight cap (bounds ML-DSA verification work per tx).
 pub const MAX_TX_WEIGHT: usize = 64_000;
 
+/// Target block interval: 5 minutes (300 seconds).
+pub const TARGET_BLOCK_SECS: u64 = 5 * 60;
+/// Difficulty retarget window in blocks: 144 blocks (12 hours at 5 min).
+pub const RETARGET_INTERVAL: u64 = 144;
+/// Difficulty bounds in leading zero bits.
+pub const MIN_DIFFICULTY: u32 = 1;
+pub const MAX_DIFFICULTY: u32 = 64;
+
 /// Encoded wire size of one transaction (weight in bytes).
 pub fn tx_weight(tx: &Transaction) -> usize {
     4 + 4 + 4 + 4 // version, locktime, nin, nout
@@ -234,6 +242,9 @@ pub struct UndoEntry {
     pub prev_tip_height: u64,
     pub prev_tip_hash: String,
     pub prev_total_supply: u64,
+    /// Difficulty required for this block (restored on rollback so the
+    /// retarget checkpoint at height H is reorg-safe).
+    pub prev_difficulty: u32,
 }
 
 /// The UTXO set + chain tip state.
@@ -374,6 +385,7 @@ impl ChainState {
             prev_tip_height: self.tip_height,
             prev_tip_hash: self.tip_hash.clone(),
             prev_total_supply: self.total_supply,
+            prev_difficulty: self.difficulty,
             ..Default::default()
         };
         for (k, v) in &delta {
@@ -406,7 +418,40 @@ impl ChainState {
         self.tip_height = block.height;
         self.tip_hash = rec.block_hash.clone();
         self.undo.push(rec);
+        // Retarget after every RETARGET_INTERVAL blocks. The new difficulty
+        // applies to the next block, so the block just applied is still
+        // checked against the old target. Deterministic from canonical
+        // timestamps only; rollback restores `prev_difficulty`.
+        if block.height.is_multiple_of(RETARGET_INTERVAL) {
+            self.difficulty = self.retarget_difficulty();
+        }
         Ok(())
+    }
+
+    /// Next difficulty from the last RETARGET_INTERVAL canonical block
+    /// timestamps. One-bit step per window (+/-), clamped to
+    /// [MIN_DIFFICULTY, MAX_DIFFICULTY]. A window is 143 intervals, so its
+    /// target span is (RETARGET_INTERVAL - 1) * TARGET_BLOCK_SECS; the actual
+    /// span is clamped to 1/4 .. 4x target before deciding.
+    fn retarget_difficulty(&self) -> u32 {
+        let n = RETARGET_INTERVAL as usize;
+        if n < 2 || self.undo.len() < n {
+            return self.difficulty;
+        }
+        let window = &self.undo[self.undo.len() - n..];
+        let first = window[0].timestamp;
+        let last = window[n - 1].timestamp;
+        let actual = last.saturating_sub(first);
+        let target = (RETARGET_INTERVAL - 1) * TARGET_BLOCK_SECS;
+        let actual = actual.clamp(target / 4, target.saturating_mul(4));
+        let next = if actual * 4 < target * 3 {
+            self.difficulty.saturating_add(1)
+        } else if actual * 3 > target * 4 {
+            self.difficulty.saturating_sub(1)
+        } else {
+            self.difficulty
+        };
+        next.clamp(MIN_DIFFICULTY, MAX_DIFFICULTY)
     }
 
     /// Canonical block hash at `height` (height 1 = first undo record).
@@ -433,6 +478,7 @@ impl ChainState {
         self.tip_height = rec.prev_tip_height;
         self.tip_hash = rec.prev_tip_hash.clone();
         self.total_supply = rec.prev_total_supply;
+        self.difficulty = rec.prev_difficulty;
         Some(rec)
     }
 
@@ -707,6 +753,81 @@ mod tests {
             }
         }
         assert!(single_only, "expected a single-SHA-256-only nonce to exist");
+    }
+
+    #[test]
+    fn difficulty_retargets_toward_five_minute_blocks() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        for h in 1..=RETARGET_INTERVAL {
+            let blk = Block {
+                height: h,
+                prev_hash: st.tip_hash.clone(),
+                // 1-minute blocks: 5x faster than the 5-minute target.
+                timestamp: 1_700_000_000 + h * 60,
+                transactions: vec![coinbase(kp.public_key.bytes.clone(), 50, h)],
+                nonce: 0,
+            };
+            let mined = mine_block(blk, st.difficulty, 10_000_000).expect("mine");
+            st.apply_block(&mined, 50).expect("apply");
+        }
+        assert_eq!(
+            st.difficulty,
+            D + 1,
+            "a fast window must raise difficulty by one bit"
+        );
+        // A block that only meets the old target is rejected at the new one.
+        let blk = Block {
+            height: RETARGET_INTERVAL + 1,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_000_000 + (RETARGET_INTERVAL + 1) * 60,
+            transactions: vec![coinbase(
+                kp.public_key.bytes.clone(),
+                50,
+                RETARGET_INTERVAL + 1,
+            )],
+            nonce: 0,
+        };
+        let mut stale = None;
+        for nonce in 0..100_000u64 {
+            let mut b = blk.clone();
+            b.nonce = nonce;
+            if b.meets_target(D) && !b.meets_target(D + 1) {
+                stale = Some(b);
+                break;
+            }
+        }
+        let stale = stale.expect("a stale-target nonce exists");
+        assert_eq!(st.apply_block(&stale, 50), Err(NodeError::BadPoW));
+        let mined = mine_block(blk, st.difficulty, 10_000_000).expect("mine at new target");
+        st.apply_block(&mined, 50).expect("apply at new target");
+        // Rolling back across the retarget checkpoint restores the old target.
+        st.roll_back_to(RETARGET_INTERVAL - 1);
+        assert_eq!(st.difficulty, D);
+        assert_eq!(st.tip_height, RETARGET_INTERVAL - 1);
+    }
+
+    #[test]
+    fn slow_window_lowers_difficulty() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        for h in 1..=RETARGET_INTERVAL {
+            let blk = Block {
+                height: h,
+                prev_hash: st.tip_hash.clone(),
+                // 15-minute blocks: 3x slower than the 5-minute target.
+                timestamp: 1_700_000_000 + h * 900,
+                transactions: vec![coinbase(kp.public_key.bytes.clone(), 50, h)],
+                nonce: 0,
+            };
+            let mined = mine_block(blk, st.difficulty, 10_000_000).expect("mine");
+            st.apply_block(&mined, 50).expect("apply");
+        }
+        assert_eq!(
+            st.difficulty,
+            D - 1,
+            "a slow window must lower difficulty by one bit"
+        );
     }
 
     #[test]
@@ -1136,7 +1257,7 @@ mod tests {
                 transactions: vec![coinbase(pk.to_vec(), reward, h)],
                 nonce: 0,
             };
-            let blk = mine_block(blk, 4, 1_000_000).expect("mine");
+            let blk = mine_block(blk, st.difficulty, 1_000_000).expect("mine");
             st.apply_block(&blk, reward).expect("apply");
             out.push(blk);
         }
@@ -1270,7 +1391,7 @@ mod tests {
                 transactions: vec![coinbase(pk.clone(), 50, h)],
                 nonce: 0,
             };
-            let blk = mine_block(blk, 4, 1_000_000).expect("mine");
+            let blk = mine_block(blk, st_b.difficulty, 1_000_000).expect("mine");
             st_b.apply_block(&blk, 50).expect("apply");
             b.push(blk);
         }
