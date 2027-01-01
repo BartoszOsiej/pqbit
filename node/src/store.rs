@@ -150,6 +150,19 @@ impl BlockStore {
     /// with no `Vec` scans and no repeated hashing of stored blocks.
     /// Returns blocks in genesis-side-first order, or None if an ancestor is
     /// missing from the store.
+    /// Canonical block at `height` (1-based). None if missing.
+    pub fn canonical_at_height(&self, height: u64) -> Option<Block> {
+        if height == 0 {
+            return None;
+        }
+        for (i, b) in self.blocks.iter().enumerate() {
+            if b.height == height && self.canonical.contains(&self.hashes[i]) {
+                return Some(b.clone());
+            }
+        }
+        None
+    }
+
     pub fn canonical_chain(&self, tip_hash: &str) -> Option<Vec<Block>> {
         let mut chain = Vec::new();
         let mut cur = tip_hash.to_string();

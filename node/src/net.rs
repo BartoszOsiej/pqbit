@@ -1150,7 +1150,44 @@ fn handle_status_conn(stream: &mut TcpStream, state: &NodeState) -> std::io::Res
         stream.write_all(resp.as_bytes())?;
         return stream.flush();
     }
-    let (code, body) = if path == "/status" || path == "/status/" {
+    let (code, body) = if let Some(hs) = path.strip_prefix("/block/") {
+        if let Ok(h) = hs.trim_end_matches('/').parse::<u64>() {
+            let store = state.blocks.lock().expect("store poisoned");
+            if let Some(b) = store.canonical_at_height(h) {
+                let txids: Vec<String> = b
+                    .transactions
+                    .iter()
+                    .map(|t| hex::encode(t.sighash()))
+                    .collect();
+                let txids_json = txids
+                    .iter()
+                    .map(|id| format!("\"{}\"", id))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (
+                    "200 OK",
+                    format!(
+                        "{{\"height\":{},\"hash\":\"{}\",\"prev_hash\":\"{}\",\"timestamp\":{},\"nonce\":{},\"utxo_root\":\"{}\",\"tx_count\":{},\"txids\":[{}]}}",
+                        b.height,
+                        b.hash(),
+                        b.prev_hash,
+                        b.timestamp,
+                        b.nonce,
+                        b.utxo_root,
+                        b.transactions.len(),
+                        txids_json
+                    ),
+                )
+            } else {
+                (
+                    "404 Not Found",
+                    "{\"error\":\"block not found\"}".to_string(),
+                )
+            }
+        } else {
+            ("400 Bad Request", "{\"error\":\"bad height\"}".to_string())
+        }
+    } else if path == "/status" || path == "/status/" {
         let chain = state.chain.lock().expect("chain poisoned");
         let pool = state.pool.lock().expect("pool poisoned");
         let store = state.blocks.lock().expect("store poisoned");
@@ -1158,10 +1195,11 @@ fn handle_status_conn(stream: &mut TcpStream, state: &NodeState) -> std::io::Res
         (
             "200 OK",
             format!(
-                "{{\"magic\":\"PQBT\",\"wire_version\":{},\"tip_height\":{},\"tip_hash\":\"{}\",\"total_supply\":{},\"difficulty\":{},\"mempool_size\":{},\"blocks_stored\":{},\"forks_stashed\":{},\"peers_known\":{},\"sig_algo\":\"ML-DSA-44+SLH-DSA-SHA2-128s\",\"status\":\"ok\"}}",
+                "{{\"magic\":\"PQBT\",\"wire_version\":{},\"tip_height\":{},\"tip_hash\":\"{}\",\"utxo_root\":\"{}\",\"total_supply\":{},\"difficulty\":{},\"mempool_size\":{},\"blocks_stored\":{},\"forks_stashed\":{},\"peers_known\":{},\"sig_algo\":\"ML-DSA-44+SLH-DSA-SHA2-128s\",\"status\":\"ok\"}}",
                 VERSION,
                 chain.tip_height,
                 chain.tip_hash,
+                chain.utxo_root(),
                 chain.total_supply,
                 chain.difficulty,
                 pool.len(),
@@ -2121,6 +2159,13 @@ mod tests {
         assert!(resp.contains("\"tip_height\":2"));
         assert!(resp.contains("\"sig_algo\":\"ML-DSA-44+SLH-DSA-SHA2-128s\""));
         assert!(resp.contains("\"status\":\"ok\""));
+        assert!(resp.contains("\"utxo_root\":\""));
+
+        let block = get("/block/1");
+        assert!(block.starts_with("HTTP/1.1 200 OK"));
+        assert!(block.contains("\"height\":1"));
+        assert!(block.contains("\"tx_count\":1"));
+        assert!(block.contains("\"utxo_root\":\""));
 
         let miss = get("/nope");
         assert!(miss.starts_with("HTTP/1.1 404 Not Found"));
