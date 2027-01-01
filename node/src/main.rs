@@ -176,6 +176,23 @@ enum Cmd {
     },
 }
 
+/// Create a file readable/writable only by its owner (0600 on Unix).
+#[cfg(unix)]
+fn create_private_file(path: &str) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &str) -> std::io::Result<std::fs::File> {
+    std::fs::File::create(path)
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.cmd {
@@ -250,13 +267,14 @@ fn main() {
                 let mut pk = std::fs::File::create("pqbit.pk").expect("create pk");
                 pk.write_all(hex::encode(&kp.public_key.bytes).as_bytes())
                     .expect("write pk");
-                let mut sk = std::fs::File::create("pqbit.sk").expect("create sk");
+                // Secret key file is created owner-only (0600): never leave it
+                // world-readable under a default umask before the user chmods.
+                let mut sk = create_private_file("pqbit.sk").expect("create sk");
                 sk.write_all(hex::encode(&kp.secret_key.bytes).as_bytes())
                     .expect("write sk");
                 println!(
-                    "wrote pqbit.pk (public / payout address) and pqbit.sk (SECRET — keep offline)"
+                    "wrote pqbit.pk (public / payout address) and pqbit.sk (SECRET — mode 600, keep offline)"
                 );
-                println!("chmod 600 pqbit.sk recommended");
             } else {
                 println!(
                     "pqbit wallet ({})",
@@ -332,6 +350,10 @@ key signs spends. Re-run with --write to store as files."
                 .trim()
                 .to_string();
             let to_bytes = hex::decode(&to).expect("to hex");
+            if algo_for_pubkey(&to_bytes).is_none() {
+                eprintln!("ERROR: recipient key is not a supported PQ output type");
+                std::process::exit(1);
+            }
 
             // first UTXO owned by our pk: extended dump format "value pubkey txid vout"
             let raw = std::fs::read_to_string(&owned).expect("read owned");
@@ -696,5 +718,33 @@ key signs spends. Re-run with --write to store as files."
             let _ = net::serve(listener, state); // runs until process ends
             let _ = stop;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn wallet_secret_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "pqbit-sk-perm-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let p = path.to_string_lossy().to_string();
+        {
+            use std::io::Write;
+            let mut f = create_private_file(&p).expect("create private file");
+            f.write_all(b"secret").expect("write");
+        }
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secret key file must be owner-only");
+        let _ = std::fs::remove_file(&path);
     }
 }
