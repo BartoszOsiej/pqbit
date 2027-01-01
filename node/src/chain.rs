@@ -7,6 +7,7 @@
 use pqbit_core::{algo_for_pubkey, verify_pq, Transaction, TxIn, TxOut};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A block in the pqbit testnet chain.
 #[derive(Debug, Clone)]
@@ -87,6 +88,27 @@ pub fn coinbase(pubkey: Vec<u8>, reward: u64, height: u64) -> Transaction {
     }
 }
 
+/// Maximum tolerated block timestamp ahead of local wall clock (seconds).
+/// Bounds how far a miner can push timestamps into the future.
+pub const MAX_FUTURE_SKEW_SECS: u64 = 2 * 3600;
+/// Median-time-past window (number of previous canonical block timestamps).
+pub const MTP_WINDOW: usize = 11;
+
+/// Is `tx` the unique canonical coinbase for `height`? The height lives in
+/// `prev_txid[0..8]` (LE), the remaining 24 bytes are zero, and the dummy
+/// input has `vout = u32::MAX` and an empty signature. Enforcing this prevents
+/// cross-height coinbase txid collisions and free 24-byte miner data fields.
+pub fn is_canonical_coinbase(tx: &Transaction, height: u64) -> bool {
+    tx.version == 1
+        && tx.locktime == 0
+        && tx.inputs.len() == 1
+        && tx.outputs.len() == 1
+        && tx.inputs[0].vout == u32::MAX
+        && tx.inputs[0].signature.is_empty()
+        && tx.inputs[0].prev_txid[0..8] == height.to_le_bytes()
+        && tx.inputs[0].prev_txid[8..] == [0u8; 24]
+}
+
 /// ML-DSA-44 verifying key size in bytes (FIPS 204). Outputs must commit a
 /// well-formed PQ key or the funds would be permanently unspendable.
 #[allow(unused_imports)]
@@ -143,6 +165,8 @@ pub enum NodeError {
     UnknownUtxo,
     BadPubKey,
     TooHeavy,
+    BadCoinbase,
+    BadTimestamp,
 }
 
 impl std::fmt::Display for NodeError {
@@ -156,6 +180,8 @@ impl std::fmt::Display for NodeError {
             NodeError::UnknownUtxo => "input references unknown UTXO",
             NodeError::BadPubKey => "output pubkey is not a supported PQ key (ML-DSA-44 or SLH-DSA-SHA2-128s)",
             NodeError::TooHeavy => "tx or block exceeds PQ weight budget",
+            NodeError::BadCoinbase => "coinbase is not canonical for this height",
+            NodeError::BadTimestamp => "block timestamp outside future skew / median-time-past bounds",
         };
         f.write_str(s)
     }
@@ -188,6 +214,8 @@ fn get_utxo(
 #[derive(Debug, Clone, Default)]
 pub struct UndoEntry {
     pub block_hash: String,
+    /// Canonical block timestamp (median-time-past input).
+    pub timestamp: u64,
     pub spent: Vec<(UtxoKey, UtxoVal)>,
     pub created: Vec<UtxoKey>,
     pub prev_tip_height: u64,
@@ -252,19 +280,39 @@ impl ChainState {
         if block_weight(block) > MAX_BLOCK_WEIGHT {
             return Err(NodeError::TooHeavy);
         }
+        // 2c. timestamp bounds: no far-future stamps, and not below the median
+        // of the last MTP_WINDOW canonical timestamps (reorg-safe via undo).
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if block.timestamp > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
+            return Err(NodeError::BadTimestamp);
+        }
+        if self.undo.len() >= MTP_WINDOW {
+            let mut ts: Vec<u64> = self
+                .undo
+                .iter()
+                .rev()
+                .take(MTP_WINDOW)
+                .map(|u| u.timestamp)
+                .collect();
+            ts.sort_unstable();
+            if block.timestamp < ts[ts.len() / 2] {
+                return Err(NodeError::BadTimestamp);
+            }
+        }
         // 3. transactions into an uncommitted delta
         let mut delta: HashMap<UtxoKey, Option<UtxoVal>> = HashMap::new();
         let mut minted = 0u64;
         let mut fees = 0u64;
         for (idx, tx) in block.transactions.iter().enumerate() {
             if idx == 0 {
-                // coinbase: no inputs to verify; exactly one PQ output whose
-                // value is capped at reward + fees of the spends in this block
-                // (checked below). Rejecting extra outputs is consensus-
-                // critical: any additional output would mint UTXOs outside
-                // `minted` / `total_supply`.
-                if tx.outputs.len() != 1 {
-                    return Err(NodeError::Overspend);
+                // coinbase: no inputs to verify; canonical shape (height bound,
+                // single dummy input, exactly one PQ output) whose value is
+                // capped at reward + fees of the spends in this block.
+                if !is_canonical_coinbase(tx, block.height) {
+                    return Err(NodeError::BadCoinbase);
                 }
                 let out = &tx.outputs[0];
                 if algo_for_pubkey(&out.pubkey).is_none() {
@@ -296,6 +344,7 @@ impl ChainState {
         // 4. build the reversible delta before touching committed state
         let mut rec = UndoEntry {
             block_hash: block.hash(),
+            timestamp: block.timestamp,
             prev_tip_height: self.tip_height,
             prev_tip_hash: self.tip_hash.clone(),
             prev_total_supply: self.total_supply,
@@ -1478,9 +1527,130 @@ mod tests {
             1_000_000,
         )
         .unwrap();
-        assert_eq!(st.apply_block(&blk, 50), Err(NodeError::Overspend));
+        assert_eq!(st.apply_block(&blk, 50), Err(NodeError::BadCoinbase));
         assert_eq!(st.utxos.len(), 0);
         assert_eq!(st.total_supply, 0);
+    }
+
+    #[test]
+    fn coinbase_must_bind_exact_block_height() {
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        // Height-1 coinbase inside a height-1 block is canonical...
+        let cb = coinbase(a.public_key.bytes.clone(), 50, 1);
+        assert!(is_canonical_coinbase(&cb, 1));
+        let b1 = mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: 1_700_000_000,
+                transactions: vec![cb.clone()],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&b1, 50).unwrap();
+
+        // ...but replaying it at height 2 (or with dirty filler bytes) fails.
+        let b2 = mine_block(
+            Block {
+                height: 2,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: 1_700_000_001,
+                transactions: vec![cb],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(st.apply_block(&b2, 50), Err(NodeError::BadCoinbase));
+        let mut dirty = coinbase(a.public_key.bytes.clone(), 50, 2);
+        dirty.inputs[0].prev_txid[31] = 1;
+        assert!(!is_canonical_coinbase(&dirty, 2));
+    }
+
+    #[test]
+    fn timestamp_bounds_reject_future_and_mtp_regressions() {
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut st = ChainState::new(D);
+        // Far-future timestamp rejected immediately.
+        let far = mine_block(
+            Block {
+                height: 1,
+                prev_hash: String::new(),
+                timestamp: now + MAX_FUTURE_SKEW_SECS + 10,
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(st.apply_block(&far, 50), Err(NodeError::BadTimestamp));
+        assert_eq!(st.tip_height, 0);
+
+        // Build MTP_WINDOW canonical blocks with timestamps around `now`.
+        for h in 1..=(MTP_WINDOW as u64) {
+            let blk = mine_block(
+                Block {
+                    height: h,
+                    prev_hash: st.tip_hash.clone(),
+                    timestamp: now - 3600 + h * 60,
+                    transactions: vec![coinbase(a.public_key.bytes.clone(), 50, h)],
+                    nonce: 0,
+                },
+                D,
+                1_000_000,
+            )
+            .unwrap();
+            st.apply_block(&blk, 50).unwrap();
+        }
+        // Median of the last 11 is now - 3600 + 6*60; a stamp below it fails.
+        let old = mine_block(
+            Block {
+                height: st.tip_height + 1,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: now - 3600,
+                transactions: vec![coinbase(
+                    a.public_key.bytes.clone(),
+                    50,
+                    st.tip_height + 1,
+                )],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(st.apply_block(&old, 50), Err(NodeError::BadTimestamp));
+        // A stamp >= median passes.
+        let good = mine_block(
+            Block {
+                height: st.tip_height + 1,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: now - 3600 + (MTP_WINDOW as u64 + 1) * 60,
+                transactions: vec![coinbase(
+                    a.public_key.bytes.clone(),
+                    50,
+                    st.tip_height + 1,
+                )],
+                nonce: 0,
+            },
+            D,
+            1_000_000,
+        )
+        .unwrap();
+        st.apply_block(&good, 50).unwrap();
+        assert_eq!(st.tip_height, MTP_WINDOW as u64 + 1);
+        // Rollback removes the timestamp too (reorg-safe MTP window).
+        assert_eq!(st.roll_back_one().unwrap().timestamp, good.timestamp);
     }
 
     #[test]

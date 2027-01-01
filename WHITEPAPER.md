@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (71/71 tests) and inspecting the code.
+> running `cargo test --release` (73/73 tests) and inspecting the code.
 
 ---
 
@@ -117,13 +117,19 @@ long chains across multiple `GETBLOCKS`/`BLOCKS` rounds.
 2. **PoW:** `block.meets_target(difficulty)` — at least `difficulty` leading
    zero bits of the first SHA-256 of the header preimage. This is a testnet
    gauge; the production PoW algorithm is **undecided** (§9).
+2b. **Timestamp:** `timestamp <= now + 7200` (`MAX_FUTURE_SKEW_SECS`) and
+   `timestamp >= median(last 11 canonical timestamps)` (MTP). The window is
+   stored in each `UndoEntry`, so it rolls back cleanly on reorg.
 3. **Weight budget (draft):** 1 WU = 1 encoded wire byte, no witness discount.
    `MAX_TX_WEIGHT = 64_000`, `MAX_BLOCK_WEIGHT = 1_000_000`.
 4. **Coinbase:** first transaction only; **exactly one** output committing a
    valid PQ key; value `minted <= subsidy + sum(block fees)`. Extra coinbase
    outputs are rejected, otherwise they would mint UTXOs outside `minted` and
-   `total_supply`. Coinbase height is committed in `prev_txid[0..8]` (LE) so
-   coinbase txids do not collide across blocks.
+   `total_supply`. `is_canonical_coinbase` enforces the exact shape:
+   version 1, locktime 0, one dummy input with `vout = u32::MAX` and empty
+   signature, `prev_txid[0..8]` = `block.height` (LE) and 24 trailing zero
+   bytes, one PQ output. Coinbase txids therefore cannot collide across
+   heights, and miners get no free 24-byte data field.
 5. **Spends:** inputs and outputs non-empty; no prevout may repeat within one
    transaction; each prevout must exist and be unspent; algorithm derived from
    prevout key; exact signature length; `verify_pq` must return true; all value
