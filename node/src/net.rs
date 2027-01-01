@@ -17,12 +17,13 @@
 //!
 //! Deliberately NOT here yet: persistent connections, unsolicited re-relay
 //! (periodic rounds propagate instead — bounded traffic), NAT traversal,
-//! reorg handling, fee policy. Boring, auditable, std-only.
+//! fee policy / RBF. Boring, auditable, std-only.
 
 #![allow(dead_code)]
 
 use crate::chain::{coinbase, mine_block, Block, ChainState, NodeError};
 use crate::mempool::Mempool;
+pub use crate::store::{BlockStore, MAX_FORK_BLOCKS};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -48,10 +49,6 @@ const MIN_TXOUT_BYTES: usize = 8 + 4; // value, pubkey len
 pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Max entries an addr book will hold (mesh cap for v1).
 pub const MAX_BOOK: usize = 512;
-/// Max blocks retained off our canonical chain (fork siblings / stashed
-/// branches). Bounds memory and per-message CPU under a flood of valid-PoW
-/// forks; no hash index yet, so the linear sibling/ancestor scan is capped too.
-pub const MAX_FORK_BLOCKS: usize = 512;
 /// Max blocks in one MSG_BLOCKS batch (bounds per-message CPU).
 pub const MAX_BLOCKS_PER_MSG: usize = 256;
 /// Encoded byte budget for one MSG_BLOCKS payload, leaving room for the
@@ -617,8 +614,8 @@ pub struct NodeState {
     pub listen: String,
     /// Coinbase reward cap (validation parameter).
     pub reward: u64,
-    /// Append-only validated block store.
-    pub blocks: Arc<Mutex<Vec<Block>>>,
+    /// Hash-indexed validated block store + bounded fork stash (reorg v2).
+    pub blocks: Arc<Mutex<BlockStore>>,
     /// The authoritative chain state (UTXO set + tip).
     pub chain: Arc<Mutex<ChainState>>,
     /// Known peer addresses.
@@ -636,29 +633,28 @@ impl NodeState {
         self.chain.lock().expect("chain poisoned").tip_height
     }
 
-    /// Store a block that does not extend our tip (a fork sibling). These are
-    /// kept so a longest-chain switch can re-apply them later without a re-fetch.
-    /// Bounded by MAX_FORK_BLOCKS: beyond the cap, new siblings are dropped
-    /// rather than growing the store without limit.
+    /// Store a block that does not extend our tip (a fork sibling). Kept in a
+    /// hash-indexed stash bounded by MAX_FORK_BLOCKS non-canonical blocks;
+    /// when full, the oldest stashed sibling is evicted (canonical blocks are
+    /// never evicted). O(1) duplicate check, no linear scan.
     fn stash_block(&self, b: &Block) {
-        let mut store = self.blocks.lock().expect("store poisoned");
-        if store.len() >= MAX_FORK_BLOCKS {
-            return;
-        }
-        if !store.iter().any(|x| x.hash() == b.hash()) {
-            store.push(b.clone());
-        }
+        self.blocks
+            .lock()
+            .expect("store poisoned")
+            .insert(b.clone());
     }
 
-    /// Validate + apply one incoming block.
+    /// Validate + apply one incoming block (reorg v2).
     ///
-    /// Fork choice (v1, honest): a block is applied when it extends our tip.
-    /// A sibling at the same height is stashed (PoW-checked and bounded).
-    /// A block TALLER than our tip by more than 1 triggers a REORG: we roll
-    /// our chain back to the fork point and re-apply the incoming branch —
-    /// standard longest-chain rule. The UTXO set is rebuilt by replaying
-    /// blocks (no undo log yet: honest, simple, correct; the store is bounded
-    /// on testnet).
+    /// Fork choice: a block is applied when it extends our tip. A same-height
+    /// sibling is stashed. A strictly taller branch whose ancestors are all
+    /// known triggers a REORG via the UTXO undo log: we roll back only to the
+    /// fork point, validate/apply only the new suffix, and atomically restore
+    /// the old tip if any new block fails. Only transactions from *actually
+    /// disconnected canonical blocks* return to the mempool (v1 wrongly swept
+    /// every non-branch block in the store, including unvalidated stashed
+    /// siblings, burning ML-DSA verification CPU). Competing forks stay in the
+    /// hash-indexed store instead of being wiped.
     pub fn apply_incoming(&self, incoming: &Block) -> Result<(), NetError> {
         let (tip_height, tip_hash, difficulty) = {
             let chain = self.chain.lock().expect("chain poisoned");
@@ -669,9 +665,10 @@ impl NodeState {
         if !incoming.meets_target(difficulty) {
             return Err(NetError::BadBlock(NodeError::BadPoW));
         }
+        let in_hash = incoming.hash(); // computed once, cached in the store
         if incoming.height <= tip_height {
             // same height, different hash → fork sibling: stash it
-            if incoming.height == tip_height && incoming.hash() != tip_hash {
+            if incoming.height == tip_height && in_hash != tip_hash {
                 self.stash_block(incoming);
             }
             return Ok(());
@@ -687,70 +684,65 @@ impl NodeState {
             self.blocks
                 .lock()
                 .expect("store poisoned")
-                .push(incoming.clone());
+                .push_canonical(incoming.clone());
             return Ok(());
         }
-        // Taller but not chaining on our tip → possible reorg. Longest-chain
-        // rule, v1: the incoming branch must already be fully known in our
-        // store (stashed earlier, chained back to genesis). If so, it is
-        // STRICTLY LONGER than our tip (height > tip_height) → reorg.
-        // A gap larger than the bounded store cannot have all ancestors known.
+        // Taller but not chaining on our tip → possible reorg. The incoming
+        // branch must already be fully known in our hash-indexed store, chained
+        // back to genesis. A gap larger than the bound cannot be complete.
         if incoming.height - tip_height > MAX_FORK_BLOCKS as u64 {
             self.stash_block(incoming);
             return Ok(());
         }
-        let store = self.blocks.lock().expect("store poisoned");
-        let mut branch: Vec<Block> = vec![incoming.clone()];
-        let mut complete = false;
-        loop {
-            let tip_prev = branch.last().unwrap().prev_hash.clone();
-            if tip_prev.is_empty() {
-                complete = true; // chained back to genesis
-                break;
-            }
-            match store.iter().find(|b| b.hash() == tip_prev) {
-                Some(prev) => branch.push(prev.clone()),
-                None => break, // missing ancestor: cannot reorg yet (stash & wait)
-            }
-        }
-        if !complete {
-            drop(store);
-            self.stash_block(incoming);
-            return Ok(());
-        }
-        drop(store);
-        // REORG: replay the incoming branch from genesis with OUR difficulty
-        let mut fresh = ChainState::new(difficulty);
-        let mut ordered = branch.clone();
-        ordered.reverse(); // genesis-side first
-        for b in &ordered {
-            fresh
-                .apply_block(b, self.reward)
-                .map_err(NetError::BadBlock)?;
-        }
-        // txs from orphaned blocks return to the mempool (best effort)
-        let new_hashes: Vec<String> = ordered.iter().map(|b| b.hash()).collect();
-        let orphaned_txs: Vec<pqbit_core::Transaction> = {
+        let ordered = {
             let store = self.blocks.lock().expect("store poisoned");
-            store
-                .iter()
-                .filter(|b| b.height > 0 && !new_hashes.contains(&b.hash()))
-                .flat_map(|b| b.transactions.iter().skip(1).cloned())
-                .collect()
+            let Some(mut ancestors) = store.ancestors_of(&incoming.prev_hash) else {
+                drop(store);
+                self.stash_block(incoming);
+                return Ok(());
+            };
+            ancestors.push(incoming.clone());
+            ancestors
         };
-        {
-            let mut pool = self.pool.lock().expect("pool poisoned");
-            for tx in &orphaned_txs {
-                let _ = pool.accept(tx, &fresh);
-            }
-        }
+        // Current canonical chain (genesis-side first), needed for exact
+        // orphaned-tx extraction and atomic restore on a bad new block.
+        let old_branch = {
+            let store = self.blocks.lock().expect("store poisoned");
+            let Some(chain) = store.canonical_chain(&tip_hash) else {
+                self.stash_block(incoming);
+                return Ok(());
+            };
+            chain
+        };
+        // REORG: undo log roll back to the common prefix, then apply only the
+        // new suffix (our difficulty + reward, atomic on failure).
+        let disconnected = {
+            let mut chain = self.chain.lock().expect("chain poisoned");
+            chain
+                .reorg_to(&ordered, &old_branch, self.reward)
+                .map_err(NetError::BadBlock)?
+        };
+        let new_hashes: Vec<String> = ordered.iter().map(|b| b.hash()).collect();
         {
             let mut store = self.blocks.lock().expect("store poisoned");
-            *store = ordered;
+            for b in &ordered {
+                store.push_canonical(b.clone()); // adds any not-yet-stored tip
+            }
+            store.set_canonical(&new_hashes); // stashed forks survive the reorg
         }
-        {
-            let mut chain = self.chain.lock().expect("chain poisoned");
-            *chain = fresh;
+        // Only transactions from blocks we actually disconnected return to
+        // the mempool; stashed sibling blocks are NOT canonical.
+        if disconnected > 0 {
+            let fork_height = tip_height - disconnected as u64;
+            let orphaned_txs: Vec<pqbit_core::Transaction> = old_branch[fork_height as usize..]
+                .iter()
+                .flat_map(|b| b.transactions.iter().skip(1).cloned())
+                .collect();
+            let mut pool = self.pool.lock().expect("pool poisoned");
+            let chain = self.chain.lock().expect("chain poisoned");
+            for tx in &orphaned_txs {
+                let _ = pool.accept(tx, &chain);
+            }
         }
         Ok(())
     }
@@ -810,7 +802,7 @@ pub fn handle_conn(mut stream: TcpStream, state: &NodeState) -> Result<(), NetEr
                 let from = decode_u64(&m.payload)?;
                 let reply = {
                     let store = state.blocks.lock().expect("store poisoned");
-                    block_batch(&store, from)
+                    block_batch(store.as_slice(), from)
                 };
                 write_message(&mut stream, MSG_BLOCKS, &encode_blocks(&reply))?;
             }
@@ -904,6 +896,7 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   <div class="card"><div class="k">Mempool size</div><div class="v" id="mempool">-</div></div>
   <div class="card"><div class="k">Peers known</div><div class="v" id="peers">-</div></div>
   <div class="card"><div class="k">Blocks stored</div><div class="v" id="blocks">-</div></div>
+  <div class="card"><div class="k">Fork stash (non-canonical)</div><div class="v" id="forks">-</div></div>
   <div class="card wide"><div class="k">Tip hash</div><div class="v sm" id="hash">-</div></div>
   <div class="card wide"><div class="k">Signature algorithm</div><div class="v sm">ML-DSA-44 (FIPS 204) - no ECDSA fallback</div></div>
   <div class="card wide"><div class="k">Node status</div><div class="v sm" id="node">connecting...</div></div>
@@ -918,7 +911,7 @@ async function refresh(){
     const j=await r.json();
     set('height',j.tip_height);set('supply',j.total_supply);
     set('difficulty',j.difficulty);set('mempool',j.mempool_size);
-    set('peers',j.peers_known);set('blocks',j.blocks_stored);
+    set('peers',j.peers_known);set('blocks',j.blocks_stored);set('forks',j.forks_stashed);
     set('hash',j.tip_hash);
     const n=document.getElementById('node');
     n.textContent=j.status==='ok'?'ok - serving':'degraded';
@@ -993,7 +986,7 @@ fn handle_status_conn(stream: &mut TcpStream, state: &NodeState) -> std::io::Res
         (
             "200 OK",
             format!(
-                "{{\"magic\":\"PQBT\",\"wire_version\":{},\"tip_height\":{},\"tip_hash\":\"{}\",\"total_supply\":{},\"difficulty\":{},\"mempool_size\":{},\"blocks_stored\":{},\"peers_known\":{},\"sig_algo\":\"ML-DSA-44\",\"status\":\"ok\"}}",
+                "{{\"magic\":\"PQBT\",\"wire_version\":{},\"tip_height\":{},\"tip_hash\":\"{}\",\"total_supply\":{},\"difficulty\":{},\"mempool_size\":{},\"blocks_stored\":{},\"forks_stashed\":{},\"peers_known\":{},\"sig_algo\":\"ML-DSA-44\",\"status\":\"ok\"}}",
                 VERSION,
                 chain.tip_height,
                 chain.tip_hash,
@@ -1001,6 +994,7 @@ fn handle_status_conn(stream: &mut TcpStream, state: &NodeState) -> std::io::Res
                 chain.difficulty,
                 pool.len(),
                 store.len(),
+                store.stashed_count(),
                 book.len(),
             ),
         )
@@ -1148,7 +1142,7 @@ pub fn gossip_round(peer: &str, state: &NodeState) -> Result<GossipRound, NetErr
     } else if our_height > their_height {
         let blocks = {
             let store = state.blocks.lock().expect("store poisoned");
-            block_batch(&store, their_height)
+            block_batch(store.as_slice(), their_height)
         };
         if !blocks.is_empty() {
             write_message(&mut s, MSG_BLOCKS, &encode_blocks(&blocks))?;
@@ -1276,7 +1270,7 @@ pub fn mine_one(state: &NodeState, difficulty: u32, max_nonce: u64) -> Result<Bl
         .blocks
         .lock()
         .expect("store poisoned")
-        .push(mined.clone());
+        .push_canonical(mined.clone());
     state
         .pool
         .lock()
@@ -1401,7 +1395,7 @@ mod tests {
         NodeState {
             listen: listen.to_string(),
             reward: REWARD,
-            blocks: Arc::new(Mutex::new(blocks)),
+            blocks: Arc::new(Mutex::new(BlockStore::from_canonical(blocks))),
             chain: Arc::new(Mutex::new(chain)),
             book: Arc::new(Mutex::new(AddrBook::new())),
             pool: Arc::new(Mutex::new(Mempool::new())),
@@ -2046,14 +2040,14 @@ mod tests {
         n.apply_incoming(&b3).expect("reorg");
         assert_eq!(n.best_height(), 3, "reorged to the longer branch");
         assert_eq!(n.chain.lock().unwrap().tip_hash, b3.hash());
-        // store now holds exactly the winning branch
-        let hashes: Vec<String> = n.blocks.lock().unwrap().iter().map(|b| b.hash()).collect();
-        assert!(hashes.contains(&b3.hash()));
-        assert!(hashes.contains(&b2b.hash()));
-        assert!(
-            !hashes.contains(&b2a.hash()),
-            "orphaned block removed from store"
-        );
+        // reorg v2 keeps competing forks; only canonical membership changes
+        let store = n.blocks.lock().unwrap();
+        let canonical: Vec<String> = store
+            .canonical_hashes(&b3.hash())
+            .expect("winning branch in store");
+        assert_eq!(canonical, vec![b1.hash(), b2b.hash(), b3.hash()]);
+        assert!(store.contains(&b2a.hash()), "orphaned fork stays stashed");
+        assert_eq!(store.stashed_count(), 1);
     }
 
     #[test]
@@ -2110,7 +2104,87 @@ mod tests {
             let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
             n.apply_incoming(&mined).expect("valid PoW sibling");
         }
-        assert_eq!(n.blocks.lock().unwrap().len(), MAX_FORK_BLOCKS);
+        {
+            let store = n.blocks.lock().unwrap();
+            assert_eq!(store.stashed_count(), MAX_FORK_BLOCKS);
+            assert_eq!(store.len(), MAX_FORK_BLOCKS + 1); // canonical tip kept
+        }
         assert_eq!(n.best_height(), 1);
+    }
+
+    #[test]
+    fn reorg_v2_does_not_pool_txs_from_stashed_siblings() {
+        use pqbit_core::{generate_pq_keypair, sign_pq, Transaction, TxIn, TxOut};
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
+        let pk = a.public_key.bytes.clone();
+        let mine = |h: u64, prev: String, ts: u64, txs: Vec<pqbit_core::Transaction>| {
+            let blk = Block {
+                height: h,
+                prev_hash: prev,
+                timestamp: ts,
+                transactions: txs,
+                nonce: 0,
+            };
+            crate::chain::mine_block(blk, D, 2_000_000).expect("mine")
+        };
+
+        // Canonical chain A: b1 <- b2a
+        let mut st = ChainState::new(D);
+        let b1 = mine(1, String::new(), 1_700_000_000, vec![coinbase(pk.clone(), REWARD, 1)]);
+        st.apply_block(&b1, REWARD).unwrap();
+        let b2a = mine(2, b1.hash(), 1_700_000_001, vec![coinbase(pk.clone(), REWARD, 2)]);
+        st.apply_block(&b2a, REWARD).unwrap();
+        let n = node_with(st, vec![b1.clone(), b2a.clone()], "10.0.0.24:18444");
+
+        // Rival branch 1 <- b2b <- b3 (longer) wins a reorg.
+        let b2b = mine(2, b1.hash(), 1_700_000_002, vec![coinbase(pk.clone(), REWARD, 2)]);
+        n.apply_incoming(&b2b).expect("stash sibling 2B");
+        let b3 = mine(3, b2b.hash(), 1_700_000_003, vec![coinbase(pk.clone(), REWARD, 3)]);
+        n.apply_incoming(&b3).expect("reorg to 2B/3");
+        assert_eq!(n.best_height(), 3);
+
+        // A competing sibling 3C on b2b carrying a VALID spend of b2b's
+        // coinbase. It is stashed (never canonical), but its tx would validate
+        // against the winning chain — v1's "every non-branch store block is
+        // orphaned" sweep would inject this ghost tx into our mempool.
+        let cb_sighash = b2b.transactions[0].sighash();
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: cb_sighash,
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: REWARD,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &a.secret_key.bytes, &spend.sighash()).unwrap();
+        let b3c = mine(
+            3,
+            b2b.hash(),
+            1_700_000_004,
+            vec![coinbase(pk.clone(), REWARD, 3), spend],
+        );
+        n.apply_incoming(&b3c).expect("stash sibling 3C");
+
+        // Extend the winning branch: triggers apply_incoming with 0 disconnected
+        // canonical blocks. v2 only returns txs from disconnected blocks.
+        let b4 = mine(4, b3.hash(), 1_700_000_005, vec![coinbase(pk.clone(), REWARD, 4)]);
+        n.apply_incoming(&b4).expect("extend winning branch");
+        assert_eq!(n.best_height(), 4);
+        assert!(n.pool.lock().unwrap().is_empty(), "stashed tx leaked into mempool");
+        {
+            let store = n.blocks.lock().unwrap();
+            assert!(store.contains(&b3c.hash()), "competing fork must survive");
+            assert_eq!(
+                store.canonical_hashes(&b4.hash()).unwrap(),
+                vec![b1.hash(), b2b.hash(), b3.hash(), b4.hash()]
+            );
+        }
     }
 }

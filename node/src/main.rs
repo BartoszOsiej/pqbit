@@ -7,6 +7,7 @@
 mod chain;
 mod mempool;
 mod net;
+mod store;
 
 use chain::{mine_block, Block, ChainState};
 use clap::{Parser, Subcommand};
@@ -488,8 +489,9 @@ key signs spends. Re-run with --write to store as files."
                 Some(h) => hex::decode(h).expect("payout hex"),
                 None => kp.public_key.bytes.clone(),
             };
-            let store: std::sync::Arc<std::sync::Mutex<Vec<chain::Block>>> =
-                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let store: std::sync::Arc<std::sync::Mutex<store::BlockStore>> = std::sync::Arc::new(
+                std::sync::Mutex::new(store::BlockStore::new()),
+            );
             for i in 1..=blocks {
                 let blk = chain::Block {
                     height: st.tip_height + 1,
@@ -507,7 +509,7 @@ key signs spends. Re-run with --write to store as files."
                 };
                 let mined = chain::mine_block(blk, difficulty, 200_000_000).expect("mining budget");
                 st.apply_block(&mined, reward).expect("valid block");
-                store.lock().expect("store").push(mined);
+                store.lock().expect("store").push_canonical(mined);
                 println!(
                     "  block {i:>3}  tip={}…  supply={}",
                     &st.tip_hash[..16],

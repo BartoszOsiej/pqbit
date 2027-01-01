@@ -175,6 +175,22 @@ fn get_utxo(
     base.get(key).cloned()
 }
 
+/// One canonical block's reversible UTXO delta (reorg v2 undo log).
+///
+/// `spent` holds the *pre-block* value of every UTXO that this block removed
+/// or overwrote; `created` holds keys that did not exist before the block.
+/// Rolling back removes `created` and restores `spent`, plus the previous tip
+/// metadata — O(block delta) instead of replaying the chain from genesis.
+#[derive(Debug, Clone, Default)]
+pub struct UndoEntry {
+    pub block_hash: String,
+    pub spent: Vec<(UtxoKey, UtxoVal)>,
+    pub created: Vec<UtxoKey>,
+    pub prev_tip_height: u64,
+    pub prev_tip_hash: String,
+    pub prev_total_supply: u64,
+}
+
 /// The UTXO set + chain tip state.
 #[derive(Default, Clone)]
 pub struct ChainState {
@@ -184,6 +200,8 @@ pub struct ChainState {
     pub tip_hash: String,
     pub total_supply: u64,
     pub difficulty: u32,
+    /// Undo record for each canonical block at height 1, 2, ... (reorg v2).
+    pub undo: Vec<UndoEntry>,
 }
 
 impl ChainState {
@@ -257,7 +275,30 @@ impl ChainState {
             .total_supply
             .checked_add(minted)
             .ok_or(NodeError::Overspend)?;
-        // 4. atomic commit
+        // 4. build the reversible delta before touching committed state
+        let mut rec = UndoEntry {
+            block_hash: block.hash(),
+            prev_tip_height: self.tip_height,
+            prev_tip_hash: self.tip_hash.clone(),
+            prev_total_supply: self.total_supply,
+            ..Default::default()
+        };
+        for (k, v) in &delta {
+            match self.utxos.get(k) {
+                Some(old) => {
+                    // existing key: save original value if removed or overwritten
+                    if v.is_none() || *v != Some(old.clone()) {
+                        rec.spent.push((k.clone(), old.clone()));
+                    }
+                }
+                None => {
+                    if v.is_some() {
+                        rec.created.push(k.clone());
+                    }
+                }
+            }
+        }
+        // 5. atomic commit
         for (k, v) in delta {
             match v {
                 Some(val) => {
@@ -270,8 +311,92 @@ impl ChainState {
         }
         self.total_supply = new_supply;
         self.tip_height = block.height;
-        self.tip_hash = block.hash();
+        self.tip_hash = rec.block_hash.clone();
+        self.undo.push(rec);
         Ok(())
+    }
+
+    /// Canonical block hash at `height` (height 1 = first undo record).
+    pub fn canonical_hash_at(&self, height: u64) -> Option<&str> {
+        if height == 0 {
+            return Some("");
+        }
+        self.undo
+            .get((height - 1) as usize)
+            .map(|u| u.block_hash.as_str())
+    }
+
+    /// Undo the current tip block. Returns its hash and the exact set of
+    /// disconnected blocks' transactions is left to the caller (the undo
+    /// record only stores UTXO state, not full blocks).
+    pub fn roll_back_one(&mut self) -> Option<UndoEntry> {
+        let rec = self.undo.pop()?;
+        for k in &rec.created {
+            self.utxos.remove(k);
+        }
+        for (k, v) in &rec.spent {
+            self.utxos.insert(k.clone(), v.clone());
+        }
+        self.tip_height = rec.prev_tip_height;
+        self.tip_hash = rec.prev_tip_hash.clone();
+        self.total_supply = rec.prev_total_supply;
+        Some(rec)
+    }
+
+    /// Roll back to `height`, returning the number of blocks disconnected.
+    pub fn roll_back_to(&mut self, height: u64) -> usize {
+        let mut n = 0;
+        while self.tip_height > height && self.roll_back_one().is_some() {
+            n += 1;
+        }
+        n
+    }
+
+    /// Reorg from the current canonical tip to `branch` (genesis-side first,
+    /// ending at the new tip) using the undo log. `old_branch` is the current
+    /// canonical chain (genesis-side first) used to restore state if a new
+    /// block fails validation. Only blocks after the common prefix are
+    /// validated/applied — O(divergence), not O(chain length).
+    /// Returns the number of disconnected canonical blocks.
+    pub fn reorg_to(
+        &mut self,
+        branch: &[Block],
+        old_branch: &[Block],
+        reward: u64,
+    ) -> Result<usize, NodeError> {
+        if branch.is_empty() || branch[0].height != 1 || !branch[0].prev_hash.is_empty() {
+            return Err(NodeError::BadPrevHash);
+        }
+        let mut common = 0usize;
+        for (i, b) in branch.iter().enumerate() {
+            if self.canonical_hash_at(b.height) == Some(b.hash().as_str()) {
+                common = i + 1;
+            } else {
+                break;
+            }
+        }
+        if (common as u64) >= self.tip_height {
+            return Err(NodeError::BadPrevHash); // new branch must be strictly longer
+        }
+        let disconnected = self.roll_back_to(common as u64);
+        let mut applied: Vec<Block> = Vec::new();
+        for b in &branch[common..] {
+            if let Err(e) = self.apply_block(b, reward) {
+                // Undo the new blocks accepted so far, then re-apply the
+                // previously canonical suffix (both were valid when applied).
+                for _ in 0..applied.len() {
+                    let _ = self.roll_back_one();
+                }
+                if old_branch.len() > common {
+                    for old in &old_branch[common..] {
+                        let _ = self.apply_block(old, reward);
+                    }
+                }
+                return Err(e);
+            }
+            applied.push(b.clone());
+        }
+        Ok(disconnected)
     }
 
     /// Read-only validation of a standalone transaction against the current
@@ -799,5 +924,183 @@ mod tests {
         let blk = mine_block(Block { nonce: 0, ..blk }, D, 10_000_000).unwrap();
         assert_eq!(st.apply_block(&blk, 50), Err(NodeError::TooHeavy));
         assert_eq!(st.tip_height, 0);
+    }
+
+    /// Deterministic coinbase-only chain for reorg/undo tests (cheap D=4).
+    fn coinbase_chain(n: u64, seed: u64, pk: &[u8], reward: u64) -> Vec<Block> {
+        let mut st = ChainState::new(4);
+        let mut out = Vec::new();
+        for h in 1..=n {
+            let blk = Block {
+                height: h,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: 1_700_000_000 + seed + h,
+                transactions: vec![coinbase(pk.to_vec(), reward, h)],
+                nonce: 0,
+            };
+            let blk = mine_block(blk, 4, 1_000_000).expect("mine");
+            st.apply_block(&blk, reward).expect("apply");
+            out.push(blk);
+        }
+        out
+    }
+
+    fn reference_state(chain: &[Block], reward: u64) -> ChainState {
+        let mut st = ChainState::new(4);
+        for b in chain {
+            st.apply_block(b, reward).expect("apply");
+        }
+        st
+    }
+
+    #[test]
+    fn undo_log_restores_exact_utxo_set_including_spends() {
+        use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let blocks = coinbase_chain(3, 0, &a.public_key.bytes, 50);
+        let mut st = reference_state(&blocks, 50);
+
+        // Signed spend in block 4: consumes one coinbase UTXO, creates a new one.
+        let ((txid, vout), (value, _)) = st.utxos.iter().next().unwrap();
+        let (txid, vout, value) = (txid.clone(), *vout, *value);
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: hex::decode(&txid).unwrap().try_into().unwrap(),
+                vout,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature =
+            sign_pq(SigAlgo::MlDsa44, &a.secret_key.bytes, &spend.sighash()).unwrap();
+        let blk4 = Block {
+            height: 4,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_000_004,
+            transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 4), spend.clone()],
+            nonce: 0,
+        };
+        let blk4 = mine_block(blk4, 4, 1_000_000).unwrap();
+        st.apply_block(&blk4, 50).unwrap();
+        assert!(st.utxos.contains_key(&(hex::encode(spend.sighash()), 0)));
+        assert_eq!(st.undo.len(), 4);
+
+        // Roll back one block: spent UTXO returns, created output disappears.
+        let rec = st.roll_back_one().expect("undo");
+        assert_eq!(rec.spent.len(), 1); // the consumed coinbase prevout
+        assert_eq!(rec.created.len(), 2); // new coinbase + spend output
+        assert_eq!(st.tip_height, 3);
+        assert_eq!(st.utxos, reference_state(&blocks, 50).utxos);
+        assert_eq!(st.total_supply, 150);
+        assert!(!st.utxos.contains_key(&(hex::encode(spend.sighash()), 0)));
+    }
+
+    #[test]
+    fn reorg_to_is_atomic_on_invalid_branch() {
+        let pk = generate_pq_keypair(SigAlgo::MlDsa44)
+            .unwrap()
+            .public_key
+            .bytes;
+        let a = coinbase_chain(8, 0, &pk, 50); // canonical chain A
+        // Rival branch B shares block 1 with A, then diverges from height 2.
+        let mut b = vec![a[0].clone()];
+        let mut st_b = reference_state(&b, 50);
+        for h in 2..=10 {
+            let blk = Block {
+                height: h,
+                prev_hash: st_b.tip_hash.clone(),
+                timestamp: 1_700_100_000 + h,
+                transactions: vec![coinbase(pk.clone(), 50, h)],
+                nonce: 0,
+            };
+            let blk = mine_block(blk, 4, 1_000_000).expect("mine");
+            st_b.apply_block(&blk, 50).expect("apply");
+            b.push(blk);
+        }
+        let mut st = reference_state(&a, 50);
+        let before = st.clone();
+
+        // Corrupt one new block's PoW on the rival branch.
+        let bad_idx = 9;
+        let good_nonce = b[bad_idx].nonce;
+        b[bad_idx].nonce = 0;
+        while b[bad_idx].meets_target(4) {
+            b[bad_idx].nonce += 1;
+        }
+        assert_eq!(st.reorg_to(&b, &a, 50), Err(NodeError::BadPoW));
+        assert_eq!(st.utxos, before.utxos, "UTXO set restored on failure");
+        assert_eq!(st.tip_height, before.tip_height);
+        assert_eq!(st.tip_hash, before.tip_hash);
+        assert_eq!(st.total_supply, before.total_supply);
+        assert_eq!(st.undo.len(), before.undo.len());
+
+        // Valid branch B: disconnect heights 2..8 (7 blocks), apply 9 new ones.
+        b[bad_idx].nonce = good_nonce;
+        assert_eq!(st.reorg_to(&b, &a, 50).unwrap(), 7);
+        let expected = reference_state(&b, 50);
+        assert_eq!(st.utxos, expected.utxos);
+        assert_eq!(st.total_supply, expected.total_supply);
+        assert_eq!(st.tip_hash, expected.tip_hash);
+        assert_eq!(st.undo.len(), 10);
+    }
+
+    #[test]
+    fn undo_reorg_vs_replay_measurement() {
+        use std::time::Instant;
+        let pk = generate_pq_keypair(SigAlgo::MlDsa44)
+            .unwrap()
+            .public_key
+            .bytes;
+        let n = 200;
+        let a = coinbase_chain(n, 0, &pk, 50);
+        // Rival branch shares heights 1..=189 with A, then adds 15 new blocks.
+        let mut b = a[..189].to_vec();
+        let mut st_b = reference_state(&b, 50);
+        for h in 190..=204 {
+            let blk = Block {
+                height: h,
+                prev_hash: st_b.tip_hash.clone(),
+                timestamp: 1_700_100_000 + h,
+                transactions: vec![coinbase(pk.clone(), 50, h)],
+                nonce: 0,
+            };
+            let blk = mine_block(blk, 4, 1_000_000).expect("mine");
+            st_b.apply_block(&blk, 50).expect("apply");
+            b.push(blk);
+        }
+        let mut st = st_b.clone();
+        // Roll back B to the shared ancestor and apply A to build canonical A.
+        st.roll_back_to(189);
+        for blk in &a[189..] {
+            st.apply_block(blk, 50).expect("apply A");
+        }
+        assert_eq!(st.tip_hash, a[n as usize - 1].hash());
+        let before = st.clone();
+
+        let t0 = Instant::now();
+        let replayed = reference_state(&b, 50);
+        let replay_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        let disconnected = st.reorg_to(&b, &a, 50).unwrap();
+        let undo_us = t1.elapsed().as_micros();
+
+        assert_eq!(disconnected, 11);
+        assert_eq!(st.utxos, replayed.utxos);
+        assert_eq!(st.tip_hash, replayed.tip_hash);
+        println!(
+            "reorg @ {n} blocks: undo-log {} us ({} disconnected) vs replay-from-genesis {} us; UTXOs={}",
+            undo_us,
+            disconnected,
+            replay_us,
+            st.utxos.len()
+        );
+        assert_eq!(before.tip_height, n);
     }
 }
