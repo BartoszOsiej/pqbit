@@ -153,6 +153,11 @@ pub fn read_message(r: &mut impl Read) -> Result<Message, NetError> {
 }
 
 pub fn write_message(w: &mut impl Write, kind: u8, payload: &[u8]) -> Result<(), NetError> {
+    // Reject before allocating a copy of an oversized payload: one
+    // GETMEMPOOL from a peer must never trigger a 100+ MiB scratch buffer.
+    if payload.len() >= MAX_MSG {
+        return Err(NetError::TooLarge);
+    }
     let mut buf = Vec::with_capacity(payload.len() + 1);
     buf.push(kind);
     buf.extend_from_slice(payload);
@@ -336,6 +341,26 @@ fn block_batch(blocks: &[Block], from_height: u64) -> Vec<Block> {
     batch
 }
 
+/// Encode at most `max_payload` bytes of pooled txs in first-seen order as a
+/// `MSG_MEMPOOL` payload. With 4,096 slots × up to 64 KB of PQ signatures, a
+/// full `encode_all` reply would exceed the 4 MiB frame cap; capping the batch
+/// keeps GETMEMPOOL replies bounded and peer-reject-free.
+fn mempool_batch(pool: &Mempool, max_payload: usize) -> Vec<u8> {
+    let mut o = Vec::new();
+    push_u32(&mut o, 0);
+    let mut count = 0u32;
+    for tx in pool.txs() {
+        let enc = crate::mempool::encode_tx(tx);
+        if o.len() + 4 + enc.len() > max_payload {
+            break;
+        }
+        o.extend_from_slice(&enc);
+        count += 1;
+    }
+    o[0..4].copy_from_slice(&count.to_le_bytes());
+    o
+}
+
 pub fn encode_blocks(blocks: &[Block]) -> Vec<u8> {
     let mut o = Vec::new();
     push_u32(&mut o, blocks.len() as u32);
@@ -444,11 +469,19 @@ impl AddrBook {
         book
     }
 
+    /// Accept only canonical `SocketAddr` spellings with a real port and a
+    /// specified IP. A loose "contains ':'" check let peers stuff the 512-slot
+    /// book with junk (`::::`, `999.999.999.999:0`, non-canonical IPv6 forms)
+    /// and crowd out reachable nodes. Canonical spelling also collapses alias
+    /// duplicates into one entry.
     fn addr_sane(addr: &str) -> bool {
-        !addr.is_empty()
-            && addr.len() <= 64
-            && !addr.contains(char::is_whitespace)
-            && addr.contains(':')
+        if addr.is_empty() || addr.len() > 64 {
+            return false;
+        }
+        match addr.parse::<std::net::SocketAddr>() {
+            Ok(sa) => sa.port() != 0 && !sa.ip().is_unspecified() && sa.to_string() == addr,
+            Err(_) => false,
+        }
     }
 
     /// Merge one addr. Returns true if it was new. Rejects junk and, when the
@@ -912,7 +945,7 @@ pub fn handle_conn(mut stream: TcpStream, state: &NodeState) -> Result<(), NetEr
             MSG_GETMEMPOOL => {
                 let payload = {
                     let pool = state.pool.lock().expect("pool poisoned");
-                    Mempool::encode_all(&pool.txs())
+                    mempool_batch(&pool, MAX_MSG - 5)
                 };
                 write_message(&mut stream, MSG_MEMPOOL, &payload)?;
             }
@@ -1522,6 +1555,68 @@ mod tests {
     }
 
     #[test]
+    fn mempool_batch_respects_frame_budget() {
+        use pqbit_core::sign_pq;
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new(D);
+        let mut pool = Mempool::new();
+        let mut prev = String::new();
+        for h in 1..=2u64 {
+            let blk = mine_block(
+                Block {
+                    height: h,
+                    prev_hash: prev,
+                    timestamp: 1_700_000_000 + h,
+                    transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, h)],
+                    nonce: 0,
+                },
+                D,
+                1_000_000,
+            )
+            .unwrap();
+            st.apply_block(&blk, REWARD).unwrap();
+            prev = blk.hash();
+            let key = st
+                .utxos
+                .keys()
+                .find(|(txid, _)| txid == &hex::encode(blk.transactions[0].sighash()))
+                .cloned()
+                .unwrap();
+            let mut tx = pqbit_core::Transaction {
+                version: 1,
+                inputs: vec![pqbit_core::TxIn {
+                    prev_txid: hex::decode(&key.0).unwrap().try_into().unwrap(),
+                    vout: key.1,
+                    signature: vec![],
+                }],
+                outputs: vec![pqbit_core::TxOut {
+                    value: REWARD - 5,
+                    pubkey: to.public_key.bytes.clone(),
+                }],
+                locktime: 0,
+            };
+            tx.inputs[0].signature =
+                sign_pq(SigAlgo::MlDsa44, &kp.secret_key.bytes, &tx.sighash()).unwrap();
+            pool.accept(&tx, &st).unwrap();
+        }
+        assert_eq!(pool.len(), 2);
+        // 3800 B per ML-DSA tx: a 4000 B budget fits exactly one.
+        let payload = mempool_batch(&pool, 4000);
+        assert!(payload.len() <= 4000);
+        assert_eq!(Mempool::decode_all(&payload).unwrap().len(), 1);
+        // Full frame budget includes both.
+        let full = mempool_batch(&pool, MAX_MSG - 5);
+        assert_eq!(Mempool::decode_all(&full).unwrap().len(), 2);
+        // write_message rejects before allocating a copy of an oversized frame.
+        let big = vec![0u8; MAX_MSG];
+        assert!(matches!(
+            write_message(&mut std::io::sink(), MSG_MEMPOOL, &big),
+            Err(NetError::TooLarge)
+        ));
+    }
+
+    #[test]
     fn gossip_pull_more_than_one_batch() {
         // A PQ chain of 260 blocks exceeds MAX_BLOCKS_PER_MSG in one reply;
         // gossip_round must pull it in multiple GETBLOCKS batches.
@@ -1559,8 +1654,18 @@ mod tests {
         assert!(!book.merge("", 1), "empty rejected");
         assert!(!book.merge("no port", 1), "needs a colon");
         assert!(!book.merge("1.2.3.4:1 with space", 1));
-        assert_eq!(book.len(), 1);
-        assert_eq!(book.addrs(), vec!["1.2.3.4:1".to_string()]);
+        // Reject malformed, unspecified, zero-port, and non-canonical addrs so
+        // an ADDR flood cannot systematically occupy the 512-slot book.
+        assert!(!book.merge("::::", 1));
+        assert!(!book.merge("999.999.999.999:18444", 1));
+        assert!(!book.merge("0.0.0.0:18444", 1));
+        assert!(!book.merge("[::]:18444", 1));
+        assert!(!book.merge("1.2.3.4:0", 1));
+        assert!(!book.merge("[0:0:0:0:0:0:0:1]:18444", 1), "non-canonical IPv6");
+        assert!(book.merge("[::1]:18445", 2), "canonical IPv6 accepted");
+        assert_eq!(book.len(), 2);
+        assert!(book.addrs().contains(&"1.2.3.4:1".to_string()));
+        assert!(book.addrs().contains(&"[::1]:18445".to_string()));
     }
 
     #[test]

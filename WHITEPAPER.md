@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (78/78 tests) and inspecting the code.
+> running `cargo test --release` (79/79 tests) and inspecting the code.
 
 ---
 
@@ -250,6 +250,13 @@ four-thread race on the same incoming block.
 - **Rate limiting:** per-peer-IP sliding-window limiter (30 connections/min
   default, hard cap on tracked peers) rejects handshake floods before any
   shared state is touched; tested with a live flood-rejection test.
+- **Outbound / addr-book framing guards:** `AddrBook` accepts only canonical
+  parseable `SocketAddr` values with a non-zero port and specified IP (junk and
+  alias spellings cannot occupy the 512-slot book). `MSG_MEMPOOL` replies are
+  byte-budgeted via `mempool_batch` (<= `MAX_MSG - 5`), and `write_message`
+  rejects oversized payloads *before* copying them, so a single GETMEMPOOL
+  request cannot trigger a 100+ MiB scratch allocation when the pool holds
+  4,096 PQ transactions.
 - **Mempool:** bounded at 4,096 txs (FIFO eviction), exact-txid and
   conflicting-prevout protection, read-only PQ signature validation before
   admission. Chained spends of unconfirmed parents are admitted using
