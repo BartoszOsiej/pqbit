@@ -16,8 +16,8 @@
 //!      transactions — the primitive behind `serve --keep-mining`.
 //!
 //! Deliberately NOT here yet: persistent connections, unsolicited re-relay
-//! (periodic rounds propagate instead — bounded traffic), NAT traversal,
-//! fee policy / RBF. Boring, auditable, std-only.
+//! (periodic rounds propagate instead — bounded traffic), NAT traversal.
+//! Boring, auditable, std-only.
 
 #![allow(dead_code)]
 
@@ -403,6 +403,12 @@ pub fn encode_blocks(blocks: &[Block]) -> Vec<u8> {
 pub fn decode_blocks(p: &[u8]) -> Result<Vec<Block>, NetError> {
     let mut r = Reader::new(p);
     let n = r.u32()? as usize;
+    // Cap the count before decoding: a 4 MiB payload of 32-byte minimal block
+    // headers would otherwise allocate ~131k Block values before the caller's
+    // MAX_BLOCKS_PER_MSG check runs.
+    if n > MAX_BLOCKS_PER_MSG {
+        return Err(NetError::TooLarge);
+    }
     if n > r.remaining() / MIN_BLOCK_BYTES {
         return Err(NetError::Truncated);
     }
@@ -1470,7 +1476,13 @@ mod tests {
         // A 4-byte count of 4 MiB elements used to allocate hundreds of MB
         // via Vec::with_capacity before reading a single element.
         let huge = (MAX_MSG as u32).to_le_bytes();
-        assert!(matches!(decode_blocks(&huge), Err(NetError::Truncated)));
+        assert!(matches!(decode_blocks(&huge), Err(NetError::TooLarge)));
+
+        // More than MAX_BLOCKS_PER_MSG minimal blocks is rejected before any
+        // Block value is constructed, even if the bytes could parse.
+        let mut many = ((MAX_BLOCKS_PER_MSG + 1) as u32).to_le_bytes().to_vec();
+        many.resize(4 + (MAX_BLOCKS_PER_MSG + 1) * MIN_BLOCK_BYTES, 0);
+        assert!(matches!(decode_blocks(&many), Err(NetError::TooLarge)));
 
         // Block header fields + ntx = 4 MiB, no transaction bytes follow.
         let mut b = Vec::new();
