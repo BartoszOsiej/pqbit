@@ -501,12 +501,19 @@ impl Mempool {
         let mut weight = 8 + 8 + 8 + 4 + 4 + 64;
         let cb_size = tx_weight(&coinbase(miner_pk.to_vec(), reward, height));
         let budget = MAX_BLOCK_WEIGHT.saturating_sub(cb_size);
+        // Roots whose ancestor package did not fit the remaining weight are
+        // skipped for this block, so lower-fee but smaller transactions can
+        // still fill the space instead of the greedy loop stopping early.
+        let mut excluded: HashSet<String> = HashSet::new();
 
         loop {
             let remaining_ids: HashSet<String> =
                 remaining.iter().map(|(id, _)| (*id).clone()).collect();
-            let mut best: Option<(u128, usize, Vec<String>, u64, usize)> = None;
+            let mut best: Option<(u128, usize, String, Vec<String>, u64, usize)> = None;
             for (i, (stored_id, _)) in remaining.iter().enumerate() {
+                if excluded.contains(*stored_id) {
+                    continue;
+                }
                 let (ids, pkg_fee, pkg_weight) = self.ancestor_package(stored_id, &remaining_ids);
                 let pkg_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
                 let admissible = ids.iter().all(|id| {
@@ -529,18 +536,19 @@ impl Mempool {
                 }
                 let score = Self::feerate(pkg_fee, pkg_weight);
                 let better = match &best {
-                    Some((bs, bi, _, _, _)) => score > *bs || (score == *bs && i < *bi),
+                    Some((bs, bi, _, _, _, _)) => score > *bs || (score == *bs && i < *bi),
                     None => true,
                 };
                 if better {
-                    best = Some((score, i, ids, pkg_fee, pkg_weight));
+                    best = Some((score, i, (*stored_id).clone(), ids, pkg_fee, pkg_weight));
                 }
             }
-            let Some((_, _, ids, pkg_fee, pkg_weight)) = best else {
+            let Some((_, _, root_id, ids, pkg_fee, pkg_weight)) = best else {
                 break;
             };
             if weight + pkg_weight > budget {
-                break;
+                excluded.insert(root_id);
+                continue;
             }
             for id in ids {
                 let pos = remaining
@@ -1451,6 +1459,94 @@ mod tests {
         let mined = crate::chain::mine_block(blk, D, 2_000_000).expect("mine");
         st.apply_block(&mined, REWARD)
             .expect("CPFP-assembled block is consensus-valid");
+    }
+
+    #[test]
+    fn block_package_skips_oversized_package_and_fills_with_smaller_tx() {
+        use crate::chain::{tx_weight, MAX_BLOCK_WEIGHT};
+        use pqbit_core::{Transaction, TxIn, TxOut};
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let pk = kp.public_key.bytes.clone();
+        let mut chain = ChainState::new(4);
+        let make_fat = |prev: [u8; 32], pk: &[u8]| Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: prev,
+                vout: 0,
+                signature: vec![0u8; 2420],
+            }],
+            outputs: (0..40)
+                .map(|_| TxOut {
+                    value: 1,
+                    pubkey: pk.to_vec(),
+                })
+                .collect(),
+            locktime: 0,
+        };
+        let mut pool = Mempool::new();
+        let add = |pool: &mut Mempool, tx: Transaction, fee: u64| -> String {
+            let id = hex::encode(tx.sighash());
+            pool.order.push(id.clone());
+            pool.fees.insert(id.clone(), fee);
+            pool.txs.insert(id.clone(), tx);
+            id
+        };
+        // 17 fat fillers (55,436 WU each, 400k fee) leave ~56k of block budget.
+        for i in 0..17u8 {
+            let prev = [i; 32];
+            chain
+                .utxos
+                .insert((hex::encode(prev), 0), (1_000_000, pk.clone()));
+            let tx = make_fat(prev, &pk);
+            add(&mut pool, tx, 400_000);
+        }
+        // A 9-tx CPFP chain: root fee 0, each child fee 40k. The deepest
+        // package has the highest feerate but is far too big for the remaining
+        // ~56k budget; the root alone is cheap (feerate 0). Chain depth is 8.
+        let root_prev = [100u8; 32];
+        chain
+            .utxos
+            .insert((hex::encode(root_prev), 0), (1_000_000, pk.clone()));
+        let root = make_fat(root_prev, &pk);
+        let mut parent_sighash = root.sighash();
+        let mut parent_id = add(&mut pool, root, 0);
+        for _ in 0..8 {
+            let child = make_fat(parent_sighash, &pk);
+            pool.created
+                .insert((parent_id.clone(), 0), parent_id.clone());
+            parent_sighash = child.sighash();
+            parent_id = add(&mut pool, child, 40_000);
+        }
+        // A small low-fee tx (3,800 WU, fee 100) does fit the remaining space.
+        let small_prev = [101u8; 32];
+        chain
+            .utxos
+            .insert((hex::encode(small_prev), 0), (1_000_000, pk.clone()));
+        let small = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: small_prev,
+                vout: 0,
+                signature: vec![0u8; 2420],
+            }],
+            outputs: vec![TxOut {
+                value: 1,
+                pubkey: pk.clone(),
+            }],
+            locktime: 0,
+        };
+        let small_id = add(&mut pool, small, 100);
+
+        let body = pool.block_package(&chain, &pk, REWARD);
+        // Old greedy loop stopped at the first package that did not fit.
+        assert!(
+            body.iter().any(|tx| hex::encode(tx.sighash()) == small_id),
+            "small tx must fill the remaining block space"
+        );
+        assert_eq!(body.len(), 19, "coinbase + 17 fillers + small tx");
+        let weight = 8 + 8 + 8 + 4 + 4 + 64 + body.iter().map(tx_weight).sum::<usize>();
+        assert!(weight <= MAX_BLOCK_WEIGHT);
+        assert_eq!(body[0].outputs[0].value, REWARD + 17 * 400_000 + 100);
     }
 
     #[test]

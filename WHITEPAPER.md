@@ -10,7 +10,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > are explicitly undecided. The PoW function is settled on SHA-256d, the target
 > block interval on 5 minutes, the weight budget constants are final, and
 > SLH-DSA verification cost is measured (§4). Everything below is verifiable by
-> running `cargo test --release` (95/95 tests) and inspecting the code.
+> running `cargo test --release` (96/96 tests) and inspecting the code.
 
 ---
 
@@ -34,7 +34,7 @@ ML-DSA-44 signature is 2,420 B versus 64 B for Schnorr — and the whole node is
 an exercise in paying that cost honestly rather than hiding it behind marketing.
 
 This document describes the engineering actually implemented in the testnet
-node, including eighteen real bugs found and fixed during development, the
+node, including nineteen real bugs found and fixed during development, the
 cryptographic and wire format decisions, and the limits of the current design.
 
 ## 2. Cryptographic primitives
@@ -335,7 +335,7 @@ Live proof: a node mined 16 blocks including one 7-sat fee spend; final supply
 was 807 pq-sats = 800 subsidy + 7 fee, and boot replay from `chain.bin`
 reproduced the identical tip and supply.
 
-## 7. Eighteen real bugs found during development
+## 7. Nineteen real bugs found during development
 
 1. **Coinbase txid collision.** Height was stored in `prev_txid` but the
    signature field was empty and not committed in the sighash preimage; every
@@ -435,6 +435,11 @@ lock, so a concurrent reorg rewrite could drop a freshly mined block from the
     rollback, leaving RAM claiming a canonical block absent from disk. Fixed by
     appending before draining the pool and rolling back chain + store on error,
     matching `apply_incoming`; the pooled txs stay available to mine again.
+19. **Oversized package ended block assembly early.** When the highest-feerate
+    ancestor package did not fit the remaining block weight, `block_package`
+    hit `break` and left the rest of the block empty, even though smaller
+    lower-fee transactions would have fit. Fixed by excluding only that root
+    for the current block and continuing the greedy selection.
 
 ## 8. Fair-launch constitution
 
