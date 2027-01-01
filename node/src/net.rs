@@ -1267,12 +1267,18 @@ pub fn gossip_round(peer: &str, state: &NodeState) -> Result<GossipRound, NetErr
             }
             let mut advanced = false;
             for b in &blocks {
-                if b.height > cursor {
+                state.apply_incoming(b)?;
+                // Advance only when our chain actually reached this height.
+                // A peer can send a PoW-valid far-future block whose parent is
+                // unknown (it gets stashed, not applied); letting its declared
+                // height move the cursor would skip every missing block and
+                // stall the pull at a fake tip.
+                let best = state.best_height();
+                if b.height > cursor && best >= b.height {
                     cursor = b.height;
                     advanced = true;
+                    round.pulled += 1;
                 }
-                state.apply_incoming(b)?;
-                round.pulled += 1;
             }
             if !advanced {
                 break;
@@ -1764,6 +1770,52 @@ mod tests {
         assert_eq!(b.best_height(), 76);
         assert_eq!(b.chain.lock().unwrap().tip_hash, tip_a);
         assert!(!b.pool.lock().unwrap().is_empty(), "bounded batch relayed");
+    }
+
+    #[test]
+    fn gossip_pull_ignores_far_future_block_for_cursor() {
+        // A malicious peer advertises a huge height and answers GETBLOCKS with
+        // a PoW-valid far-future block whose parent we do not know. The block
+        // is stashed, not applied, and the sync cursor must not jump to its
+        // declared height (otherwise the pull stops before real blocks).
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let far = mine_block(
+            Block {
+                height: 1_000_000,
+                prev_hash: "deadbeef".to_string(),
+                timestamp: 1_700_000_000,
+                transactions: vec![coinbase(kp.public_key.bytes.clone(), REWARD, 1_000_000)],
+                nonce: 0,
+            },
+            D,
+            2_000_000,
+        )
+        .expect("mine far-future block");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+            let _hs = read_message(&mut s).unwrap();
+            write_message(
+                &mut s,
+                MSG_HANDSHAKE,
+                &encode_handshake(MAGIC, VERSION, 1_000_000),
+            )
+            .unwrap();
+            let _announce = read_message(&mut s).unwrap();
+            let _getaddr = read_message(&mut s).unwrap();
+            write_message(&mut s, MSG_ADDR, &encode_addrs(&[])).unwrap();
+            let _getblocks = read_message(&mut s).unwrap();
+            write_message(&mut s, MSG_BLOCKS, &encode_blocks(&[far])).unwrap();
+            let _tx = read_message(&mut s).unwrap();
+            let _gm = read_message(&mut s).unwrap();
+            write_message(&mut s, MSG_MEMPOOL, &Mempool::encode_all(&[])).unwrap();
+        });
+        let c = node_with(ChainState::new(D), Vec::new(), "10.0.0.19:18444");
+        let r = gossip_round(&addr, &c).expect("round with hostile far-future block");
+        assert_eq!(c.best_height(), 0, "far-future block was not applied");
+        assert_eq!(r.pulled, 0, "stashed block is not counted as pulled");
     }
 
     #[test]

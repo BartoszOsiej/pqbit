@@ -10,7 +10,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > are explicitly undecided. The PoW function is settled on SHA-256d, the target
 > block interval on 5 minutes, the weight budget constants are final, and
 > SLH-DSA verification cost is measured (§4). Everything below is verifiable by
-> running `cargo test --release` (92/92 tests) and inspecting the code.
+> running `cargo test --release` (93/93 tests) and inspecting the code.
 
 ---
 
@@ -34,7 +34,7 @@ ML-DSA-44 signature is 2,420 B versus 64 B for Schnorr — and the whole node is
 an exercise in paying that cost honestly rather than hiding it behind marketing.
 
 This document describes the engineering actually implemented in the testnet
-node, including fifteen real bugs found and fixed during development, the
+node, including seventeen real bugs found and fixed during development, the
 cryptographic and wire format decisions, and the limits of the current design.
 
 ## 2. Cryptographic primitives
@@ -335,7 +335,7 @@ Live proof: a node mined 16 blocks including one 7-sat fee spend; final supply
 was 807 pq-sats = 800 subsidy + 7 fee, and boot replay from `chain.bin`
 reproduced the identical tip and supply.
 
-## 7. Fifteen real bugs found during development
+## 7. Seventeen real bugs found during development
 
 1. **Coinbase txid collision.** Height was stored in `prev_txid` but the
    signature field was empty and not committed in the sighash preimage; every
@@ -418,6 +418,17 @@ lock, so a concurrent reorg rewrite could drop a freshly mined block from the
     never pruned them back to `MAX_FORK_BLOCKS`; repeated deep reorgs grew the
     stash without bound. Fixed by pruning oldest non-canonical blocks after
     the canonical set switches.
+16. **Decoded block count only bounded by payload bytes.** `decode_blocks`
+    allowed up to `remaining / 32` (~131k) entries before `handle_conn` applied
+    `MAX_BLOCKS_PER_MSG`, allocating that many `Block` values from a 4 MiB
+    frame. Fixed by rejecting `n > MAX_BLOCKS_PER_MSG` before decoding.
+17. **Sync cursor trusted a stashed far-future block.** The gossip pull loop
+    moved `cursor` to any received block's declared height before/regardless
+    of whether the block was applied. A malicious peer could advertise height
+    1,000,000, answer `GETBLOCKS` with a PoW-valid orphan at that height (which
+    `apply_incoming` merely stashed), and make the node consider itself synced
+    past every missing block. Fixed by advancing the cursor only when the
+    chain actually reached that height.
 
 ## 8. Fair-launch constitution
 
