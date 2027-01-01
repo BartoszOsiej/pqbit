@@ -8,7 +8,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); PoW algorithm and several
 > policy constants are explicitly undecided. Everything below is verifiable by
-> running `cargo test --release` (79/79 tests) and inspecting the code.
+> running `cargo test --release` (80/80 tests) and inspecting the code.
 
 ---
 
@@ -32,7 +32,7 @@ ML-DSA-44 signature is 2,420 B versus 64 B for Schnorr — and the whole node is
 an exercise in paying that cost honestly rather than hiding it behind marketing.
 
 This document describes the engineering actually implemented in the testnet
-node, including nine real bugs found and fixed during development, the
+node, including ten real bugs found and fixed during development, the
 cryptographic and wire format decisions, and the limits of the current design.
 
 ## 2. Cryptographic primitives
@@ -129,7 +129,8 @@ long chains across multiple `GETBLOCKS`/`BLOCKS` rounds.
    median; that guard is local policy, not a consensus rule. See §7.9.
 3. **Weight budget (draft):** 1 WU = 1 encoded wire byte, no witness discount.
    `MAX_TX_WEIGHT = 64_000`, `MAX_BLOCK_WEIGHT = 1_000_000`.
-4. **Coinbase:** first transaction only; **exactly one** output committing a
+4. **Coinbase:** a block must contain at least the coinbase; first transaction
+   only; **exactly one** output committing a
    valid PQ key; value `minted <= subsidy + sum(block fees)`. Extra coinbase
    outputs are rejected, otherwise they would mint UTXOs outside `minted` and
    `total_supply`. `is_canonical_coinbase` enforces the exact shape:
@@ -280,7 +281,7 @@ Live proof: a node mined 16 blocks including one 7-sat fee spend; final supply
 was 807 pq-sats = 800 subsidy + 7 fee, and boot replay from `chain.bin`
 reproduced the identical tip and supply.
 
-## 7. Nine real bugs found during development
+## 7. Ten real bugs found during development
 
 1. **Coinbase txid collision.** Height was stored in `prev_txid` but the
    signature field was empty and not committed in the sighash preimage; every
@@ -330,6 +331,12 @@ reproduced the identical tip and supply.
    not depend on local time. Added a deterministic MTP upper bound
    `timestamp <= median(last 11) + 7200` (reorg-safe via `UndoEntry.timestamp`),
    retaining the wall-clock check strictly as bootstrap local policy.
+10. **Empty block without a coinbase.** `apply_block` iterated the
+    transaction list and checked `is_canonical_coinbase` only when index 0 was
+    visited, so a `transactions: []` block passed with `minted = 0` and advanced
+    `tip_height`/`tip_hash`/`total_supply` (unchanged) with no coinbase at all.
+    Fixed by rejecting an empty transaction list with `BadCoinbase` before the
+    delta is built.
 
 ## 8. Fair-launch constitution
 

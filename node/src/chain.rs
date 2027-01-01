@@ -314,6 +314,12 @@ impl ChainState {
                 return Err(NodeError::BadTimestamp);
             }
         }
+        // 2d. a block must contain a coinbase (first transaction); an empty
+        // transaction list used to pass the loop below with minted = 0 and
+        // advance the tip with no coinbase at all.
+        if block.transactions.is_empty() {
+            return Err(NodeError::BadCoinbase);
+        }
         // 3. transactions into an uncommitted delta
         let mut delta: HashMap<UtxoKey, Option<UtxoVal>> = HashMap::new();
         let mut minted = 0u64;
@@ -634,6 +640,23 @@ mod tests {
             nonce: 0,
         };
         mine_block(b, state.difficulty, 10_000_000).expect("mine within budget")
+    }
+
+    #[test]
+    fn block_without_coinbase_is_rejected() {
+        let mut st = ChainState::new(D);
+        let empty = Block {
+            height: 1,
+            prev_hash: String::new(),
+            timestamp: 1_700_000_000,
+            transactions: vec![],
+            nonce: 0,
+        };
+        let mined = mine_block(empty, D, 10_000_000).expect("empty block mines");
+        assert_eq!(st.apply_block(&mined, 50), Err(NodeError::BadCoinbase));
+        assert_eq!(st.tip_height, 0);
+        assert_eq!(st.total_supply, 0);
+        assert!(st.utxos.is_empty());
     }
 
     #[test]
