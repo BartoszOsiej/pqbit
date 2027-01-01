@@ -4,8 +4,9 @@
 //!   1. read-only PQ validation of standalone and chained txs
 //!      (chain::validate_spend_against),
 //!   2. duplicate protection: exact-txid and conflicting-inputs,
-//!   3. bounded pool (MAX_POOL txs), oldest non-ancestor evicted (FIFO) with
-//!      descendant cascade, unconfirmed chains bounded by MAX_CHAIN_DEPTH,
+//!   3. bounded pool (MAX_POOL txs), lowest-feerate non-ancestor package
+//!      evicted with descendant cascade, unconfirmed chains bounded by
+//!      MAX_CHAIN_DEPTH,
 //!   4. wire relay: TX / GETMEMPOOL / MEMPOOL messages on the existing
 //!      framing, reusing gossip_round's connection pattern,
 //!   5. miner integration: `serve` packs mempool spends into new blocks on top
@@ -18,8 +19,11 @@
 //! through the coinbase (consensus-enforced in `chain::apply_block`); the
 //! assembler orders admissible transactions by fee per 1e6 weight units using
 //! cached admission-time validation (no repeated PQ verification in O(n^2)),
-//! re-checking dependencies after every pick. Deliberately NOT here yet:
-//! RBF/replace-by-fee, child-pays-for-parent packages, feerate-based eviction.
+//! re-checking dependencies after every pick. A full pool evicts the
+//! lowest-feerate package (tx + unconfirmed descendants) that is not an
+//! ancestor of the incoming tx, and only if the incoming feerate is strictly
+//! higher. Deliberately NOT here yet: RBF/replace-by-fee, child-pays-for-parent
+//! packages, a minimum relay feerate.
 
 #![allow(dead_code)]
 
@@ -29,7 +33,7 @@ use crate::chain::{
 use pqbit_core::Transaction;
 use std::collections::{HashMap, HashSet};
 
-/// Hard cap: mempool holds at most MAX_POOL transactions (FIFO eviction).
+/// Hard cap: mempool holds at most MAX_POOL transactions (feerate eviction).
 pub const MAX_POOL: usize = 4096;
 /// Hard cap on unconfirmed ancestor depth (bounds chained-package DoS).
 pub const MAX_CHAIN_DEPTH: u8 = 8;
@@ -60,7 +64,8 @@ pub enum MempoolError {
     Conflicting,
     /// Unconfirmed ancestor chain exceeds MAX_CHAIN_DEPTH.
     TooDeep,
-    /// Pool at MAX_POOL; tx rejected (v1 has no fee-based eviction).
+    /// Pool at MAX_POOL and the incoming tx does not outbid the lowest-feerate
+    /// evictable package (or every pooled tx is an ancestor of the incoming tx).
     Full,
 }
 
@@ -90,9 +95,11 @@ impl Mempool {
     }
 
     /// Validate + admit one transaction, including spends of unconfirmed
-    /// parents already in the pool. On a full pool, the oldest tx (and its
-    /// descendants) that is not an ancestor of the incoming tx is evicted
-    /// before admitting it, so the validated parent chain always survives.
+    /// parents already in the pool. On a full pool, the lowest-feerate package
+    /// (tx + unconfirmed descendants) that is not an ancestor of the incoming
+    /// tx is evicted before admitting it, and only when the incoming tx's
+    /// feerate is strictly higher, so the validated parent chain always
+    /// survives and free/low-fee churn cannot displace paying transactions.
     pub fn accept(&mut self, tx: &Transaction, chain: &ChainState) -> Result<(), MempoolError> {
         let txid = hex::encode(tx.sighash());
         if self.txs.contains_key(&txid) {
@@ -141,22 +148,40 @@ impl Mempool {
             .validate_spend_against(tx, &overlay)
             .map_err(MempoolError::Invalid)?;
 
-        // Evict FIFO, but never an ancestor of the incoming tx: dropping a
-        // parent after validation (its overlay is already built) would leave
-        // a dangling tx referencing a prevout that no longer exists in the
-        // pool or chain. Evicting an ancestor's descendant is impossible when
-        // the ancestor itself is excluded (drop cascades downward), so the
-        // whole ancestor closure stays intact.
+        // Evict by package feerate, but never an ancestor of the incoming tx:
+        // dropping a parent after validation (its overlay is already built)
+        // would leave a dangling tx referencing a prevout that no longer
+        // exists in the pool or chain. Evicting an ancestor's descendant is
+        // impossible when the ancestor itself is excluded (drop cascades
+        // downward), so the whole ancestor closure stays intact.
+        let incoming_rate = Self::feerate(fee, tx_weight(tx));
         let ancestors = self.ancestor_txids(&parents);
         while self.txs.len() >= MAX_POOL {
-            let victim = self
-                .order
-                .iter()
-                .find(|id| !ancestors.contains(*id))
-                .cloned();
-            let Some(victim) = victim else {
+            // Lowest package feerate wins as victim; ties go to the oldest
+            // insertion. The package includes every pooled descendant so a
+            // low-fee parent with a high-fee child is protected by its
+            // combined rate, and dropping it removes exactly what was priced.
+            let mut best: Option<(u128, usize, String)> = None;
+            for (i, id) in self.order.iter().enumerate() {
+                if ancestors.contains(id) {
+                    continue;
+                }
+                let (pkg_fee, pkg_weight) = self.package_stats(id);
+                let rate = Self::feerate(pkg_fee, pkg_weight);
+                let better = match &best {
+                    Some((br, bi, _)) => rate < *br || (rate == *br && i < *bi),
+                    None => true,
+                };
+                if better {
+                    best = Some((rate, i, id.clone()));
+                }
+            }
+            let Some((victim_rate, _, victim)) = best else {
                 return Err(MempoolError::Full);
             };
+            if incoming_rate <= victim_rate {
+                return Err(MempoolError::Full);
+            }
             self.drop_tx(&victim);
         }
 
@@ -183,6 +208,36 @@ impl Mempool {
         self.fees.insert(txid.clone(), fee);
         self.depth.insert(txid, depth);
         Ok(())
+    }
+
+    /// Fee density in sats per 1e6 weight units (same scale as mining).
+    fn feerate(fee: u64, weight: usize) -> u128 {
+        (fee as u128) * 1_000_000 / (weight.max(1) as u128)
+    }
+
+    /// Total fee and weight of `root` plus all pooled descendants (its
+    /// unconfirmed package). Each descendant is counted once even if it has
+    /// multiple unconfirmed parents.
+    fn package_stats(&self, root: &str) -> (u64, usize) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = vec![root];
+        let mut fee = 0u64;
+        let mut weight = 0usize;
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(t) = self.txs.get(id) {
+                fee = fee.saturating_add(self.fees.get(id).copied().unwrap_or(0));
+                weight = weight.saturating_add(tx_weight(t));
+            }
+            if let Some(kids) = self.children.get(id) {
+                for kid in kids {
+                    stack.push(kid.as_str());
+                }
+            }
+        }
+        (fee, weight)
     }
 
     /// Transitive unconfirmed ancestors of a tx set (parents, grandparents, …).
@@ -1040,6 +1095,77 @@ mod tests {
         assert_eq!(body[1].sighash(), parent.sighash());
         assert_eq!(body[2].sighash(), child.sighash());
         assert_eq!(body[3].sighash(), grandchild.sighash());
+    }
+
+    #[test]
+    fn full_pool_evicts_lowest_feerate_not_oldest_and_rejects_lowball() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let (st, _) = one_block(&kp);
+        let key = st.utxos.keys().next().unwrap().clone();
+        let incoming = spend_utxo(&kp, &key, 40, to.public_key.bytes.clone()); // fee 10
+        assert!(incoming.inputs[0].signature.len() == 2420);
+
+        // Realistic 3800 WU dummy shape, inserted manually with chosen fees.
+        let dummy = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: [9u8; 32],
+                vout: 0,
+                signature: vec![0u8; 2420],
+            }],
+            outputs: vec![TxOut {
+                value: 1,
+                pubkey: vec![0xAB; 1312],
+            }],
+            locktime: 0,
+        };
+        let fill = |pool: &mut Mempool, cheap_fee: Option<u64>| {
+            for i in 0..MAX_POOL {
+                let id = format!("dummy{i:04}");
+                pool.txs.insert(id.clone(), dummy.clone());
+                // Oldest entry always pays well; index 1 is the cheap one
+                // when enabled, so FIFO would evict the oldest while feerate
+                // eviction must pick index 1.
+                let fee = match cheap_fee {
+                    Some(f) if i == 1 => f,
+                    Some(_) if i == 0 => 100_000,
+                    Some(_) => 50_000,
+                    None => 50_000,
+                };
+                pool.fees.insert(id.clone(), fee);
+                pool.depth.insert(id.clone(), 0);
+                pool.order.push(id);
+            }
+        };
+
+        // 1) Lowball incoming (fee 0) cannot displace any paying pool entry.
+        let lowball = spend_utxo(&kp, &key, 50, to.public_key.bytes.clone());
+        let mut pool = Mempool::new();
+        fill(&mut pool, None);
+        assert!(matches!(
+            pool.accept(&lowball, &st),
+            Err(MempoolError::Full)
+        ));
+        assert_eq!(pool.len(), MAX_POOL);
+        assert!(!pool.txs.contains_key(&hex::encode(lowball.sighash())));
+
+        // 2) Incoming fee 10 / 3800 WU beats the 1 sat dummy, so that dummy
+        // is evicted — not the oldest high-fee entry.
+        let mut pool = Mempool::new();
+        fill(&mut pool, Some(1));
+        let oldest = pool.order[0].clone();
+        let cheap = pool.order[1].clone();
+        assert!(pool.fees[&cheap] == 1 && pool.fees[&oldest] == 100_000);
+        pool.accept(&incoming, &st)
+            .expect("incoming outbids the cheap entry");
+        assert_eq!(pool.len(), MAX_POOL);
+        assert!(
+            pool.txs.contains_key(&oldest),
+            "oldest high-fee entry stays"
+        );
+        assert!(!pool.txs.contains_key(&cheap), "lowest feerate evicted");
+        assert!(pool.txs.contains_key(&hex::encode(incoming.sighash())));
     }
 
     #[test]

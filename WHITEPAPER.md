@@ -10,7 +10,7 @@ Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 > are explicitly undecided. The PoW function is settled on SHA-256d, the target
 > block interval on 5 minutes, the weight budget constants are final, and
 > SLH-DSA verification cost is measured (§4). Everything below is verifiable by
-> running `cargo test --release` (88/88 tests) and inspecting the code.
+> running `cargo test --release` (89/89 tests) and inspecting the code.
 
 ---
 
@@ -298,18 +298,21 @@ mining node and its P2P threads.
   4,096 PQ transactions. The periodic `MSG_TX` mempool broadcast in
   `gossip_round` uses the same byte-budgeted batch, so a large pool cannot
   make every gossip round fail at the frame cap.
-- **Mempool:** bounded at 4,096 txs (FIFO eviction), exact-txid and
+- **Mempool:** bounded at 4,096 txs (feerate eviction), exact-txid and
   conflicting-prevout protection, read-only PQ signature validation before
   admission. Chained spends of unconfirmed parents are admitted using
   `ChainState::validate_spend_against` (parent outputs form a verified overlay;
   the child's PQ signature is still checked against the exact pubkey committed
   by its parent), with unconfirmed ancestor depth capped at 8
-  (`MAX_CHAIN_DEPTH`). A full pool evicts the oldest transaction that is not a
-  transitive ancestor of the incoming transaction (and cascades to its
-  descendants), so admission never leaves a dangling child whose parent was
-  evicted after validation. `spent`, `created`, and `children` indices evict
-  descendants whenever a parent is dropped, evicted, or outspent by a mined tx,
-  and keep the pool's indices consistent.
+  (`MAX_CHAIN_DEPTH`). A full pool evicts the lowest-feerate **package** (tx
+  plus all its unconfirmed descendants, counting each descendant once) among
+  entries that are not a transitive ancestor of the incoming transaction. The
+  incoming tx must have a strictly higher own feerate (`fee * 1e6 / tx_weight`)
+  than the victim package, so free/low-fee churn cannot displace paying
+  transactions; a tie is rejected (`MempoolError::Full`). Descendant cascade
+  keeps `spent`, `created`, and `children` consistent whenever a parent is
+  dropped, evicted, or outspent by a mined tx. RBF, CPFP packages, and a
+  minimum relay feerate remain future policy.
 - **Fee policy (v1):** `Mempool::block_package` greedily picks the admissible
   transaction with the highest integer fee density
   (`fee * 1,000,000 / tx_weight`), rechecking UTXO dependencies after every pick
@@ -426,8 +429,8 @@ None of these are finalized.
 
 ## 9. Open problems
 
-1. **Mempool policy:** RBF, CPFP package eviction, feerate-based eviction, and
-   a minimum relay feerate (chained transaction admission with bounded depth is
+1. **Mempool policy:** RBF, CPFP packages, and a minimum relay feerate
+   (chained admission with bounded depth and feerate-based package eviction are
    implemented).
 2. **State commitments:** UTXO commitments / accumulator design to let light
    clients verify state without downloading full history.
