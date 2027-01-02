@@ -70,10 +70,9 @@ enum Cmd {
     Mine {
         #[arg(long, default_value_t = 3)]
         blocks: u64,
-        #[arg(long, default_value_t = 12)]
-        difficulty: u32,
-        #[arg(long, default_value_t = 50)]
-        reward: u64,
+        /// Mining difficulty in leading zero bits (default: network initial)
+        #[arg(long)]
+        difficulty: Option<u32>,
         /// Payout address (pubkey hex); defaults to a fresh keypair
         #[arg(long)]
         payout: Option<String>,
@@ -175,10 +174,9 @@ enum Cmd {
     Serve {
         #[arg(long, default_value_t = 5)]
         blocks: u64,
-        #[arg(long, default_value_t = 12)]
-        difficulty: u32,
-        #[arg(long, default_value_t = 50)]
-        reward: u64,
+        /// Mining difficulty in leading zero bits (default: network initial)
+        #[arg(long)]
+        difficulty: Option<u32>,
         /// Listen address (default: testnet 127.0.0.1:18445, mainnet 18444)
         #[arg(long)]
         listen: Option<String>,
@@ -463,18 +461,13 @@ fn main() {
         Cmd::Mine {
             blocks,
             difficulty,
-            reward,
             payout,
             dump_utxos,
             extended,
             network,
         } => {
             let net = network.network();
-            if net == Network::Mainnet {
-                eprintln!("mainnet genesis is not frozen yet; use --network testnet");
-                std::process::exit(1);
-            }
-            let _ = reward;
+            let difficulty = difficulty.unwrap_or_else(|| net.initial_difficulty());
             println!("pqbit-node :: miner ({:?})", net);
             println!("  difficulty : {difficulty} leading zero bits");
             println!(
@@ -875,7 +868,6 @@ key signs spends. Re-run with --write to store as files."
         Cmd::Serve {
             blocks,
             difficulty,
-            reward,
             listen,
             seeds,
             interval,
@@ -890,12 +882,8 @@ key signs spends. Re-run with --write to store as files."
             network,
         } => {
             let net = network.network();
-            if net == Network::Mainnet {
-                eprintln!("mainnet genesis is not frozen yet; use --network testnet");
-                std::process::exit(1);
-            }
             let listen = listen.unwrap_or_else(|| format!("127.0.0.1:{}", net.default_port()));
-            let _ = reward;
+            let difficulty = difficulty.unwrap_or_else(|| net.initial_difficulty());
             println!(
                 "pqbit-node :: p2p peer ({:?}, phase 3 — gossip: addr exchange + push/pull)",
                 net
@@ -921,8 +909,8 @@ key signs spends. Re-run with --write to store as files."
                     let path = std::path::Path::new(p);
                     let res = persist::BlockLog::load(path).expect("read chain log");
                     if !res.blocks.is_empty() {
-                        if res.blocks[0].hash() != genesis.hash() {
-                            eprintln!("chain file genesis does not match testnet v2 genesis");
+                        if res.blocks[0].hash() != net.genesis_hash() {
+                            eprintln!("chain file genesis does not match the {net:?} genesis");
                             std::process::exit(1);
                         }
                         let mut replay =

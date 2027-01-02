@@ -1,10 +1,9 @@
-# pqbit Chain Parameters — v1.0 (proposal for mainnet freeze)
+# pqbit Chain Parameters — v1.0 (FROZEN)
 
-> **Status: PROPOSED, not frozen.** This file is milestone M0 of the launch plan.
-> Mainnet genesis is frozen only after the founder confirms the open items in
-> §7 and the genesis hash is published in [GENESIS.md](GENESIS.md).
-> Testnet v1 (wire v4) is replaced by testnet v2 with the same rules and
-> different network identifiers.
+> **Status: FROZEN 2027-01-02** (mainnet v1.0). All §7 items are resolved and
+> the genesis hashes below are pinned by tests in `node/src/chain.rs`.
+> Testnet v2 uses the same rules with different network identifiers and a
+> development genesis key. Testnet v1 (wire v4) is not compatible.
 
 ## 1. Networks
 
@@ -33,16 +32,22 @@ height `0`; the first applied block is height `1`).
 |---|---|
 | Height | `1` |
 | `prev_hash` | empty string |
-| Timestamp | `1767225600` (2027-01-01 00:00:00 UTC) |
+| Timestamp | `1798761600` (2027-01-01 00:00:00 UTC) |
 | Transactions | one canonical coinbase, paid to the founder public key |
 | Coinbase value | `0` pq-sats (no premine, no genesis allocation) |
 | `utxo_root` | Merkle root of the single 0-value UTXO |
 | Initial difficulty | `24` leading zero bits |
-| Nonce | mined to satisfy difficulty `24` |
-| Genesis hash | published in `GENESIS.md` when frozen |
+| Nonce | `18057015` |
+| Genesis hash | `000000ec315809adce1fe3e1d3fe19da6a217e0bf9e09a4aacc25aa3734fa2d6` |
 
-The founder public key is generated offline for mainnet. The repository files
-`pqbit.pk` / `pqbit.sk` are development keys and MUST NOT be used for mainnet.
+The founder public key is generated offline for mainnet and pinned as
+`MAINNET_GENESIS_PUBKEY_HEX` in `node/src/chain.rs`. Its secret key is not in
+the repository (`keys/*.sk` is gitignored). The repository files `pqbit.pk` /
+`pqbit.sk` are development keys and MUST NOT be used for mainnet.
+
+Testnet v2 genesis: timestamp `1767225600` (2026-01-01 00:00:00 UTC), nonce
+`26350`, development key from `pqbit.pk`, hash
+`0000232c6b13eb2af0395e41b365e8ec41fe8ef5ef7788d5942eb227708fda12`.
 
 The founder stash (≤ 100 pqc, single public address, never moved) comes only
 from honest mining after genesis. Genesis itself mints nothing.
@@ -99,9 +104,9 @@ function of block height.
 - Timestamp rules: median-time-past window of 11 blocks, max future skew 7200 s.
 - Wire frame cap: 4 MiB; block batch cap: 256; fork stash cap: 512.
 
-## 7. Open items to confirm before mainnet freeze
+## 7. Frozen items (resolved)
 
-1. Founder mainnet public key (generate offline; publish pubkey only).
+1. Founder mainnet public key: generated offline; pubkey pinned in code, secret key kept out of the repository.
 2. Initial difficulty `24` (enough to be non-trivial, retargets ±1 bit per 144 blocks).
 3. Genesis timestamp `2027-01-01 00:00:00 UTC`.
 4. Genesis coinbase value `0` (no premine).

@@ -1,7 +1,8 @@
 # pqbit Genesis Parameters — DRAFT v0.1 (open review)
 
-> **See also:** [CHAIN_PARAMS.md](CHAIN_PARAMS.md) — v1.0 proposal for the mainnet
-> freeze (network IDs, fixed genesis, coinbase maturity, address format).
+> **See also:** [CHAIN_PARAMS.md](CHAIN_PARAMS.md) — frozen v1.0 mainnet
+> parameters (mainnet genesis hash
+> `000000ec315809adce1fe3e1d3fe19da6a217e0bf9e09a4aacc25aa3734fa2d6`).
 
 > **Status: DRAFT.** Nothing here is final. This document exists so the community
 > can tear it apart **before** genesis, not after. Comment via GitHub Issues on

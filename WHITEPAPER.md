@@ -4,13 +4,14 @@
 Hartwell Labs · Bartosz Osiej · 2027-01-01  
 Repository: https://github.com/BartoszOsiej/pqbit · License: MIT
 
-> **Status:** this describes a working **testnet node in Rust**, not a launched
+> **Status:** this describes a working **node in Rust** (mainnet genesis frozen,
+> testnet v2 active), not a launched
 > mainnet. No coin sale, no premine, no price claims, no launch date. Genesis
 > parameters remain open in [GENESIS.md](GENESIS.md); several policy constants
 > are explicitly undecided. The PoW function is settled on SHA-256d, the target
 > block interval on 5 minutes, the weight budget constants are final, and
 > SLH-DSA verification cost is measured (§4). Everything below is verifiable by
-> running `cargo test --release` (113/113 tests) and inspecting the code.
+> running `cargo test --release` (114/114 tests) and inspecting the code.
 
 ---
 

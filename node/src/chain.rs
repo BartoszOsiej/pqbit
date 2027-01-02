@@ -109,7 +109,10 @@ pub fn coinbase(pubkey: Vec<u8>, reward: u64, height: u64) -> Transaction {
 pub const MAX_SUPPLY: u64 = 21_000_000 * 100_000_000;
 pub const INITIAL_SUBSIDY: u64 = 50 * 100_000_000;
 pub const HALVING_INTERVAL: u64 = 210_000;
-pub const GENESIS_TIMESTAMP: u64 = 1_767_225_600;
+/// Testnet v2 genesis timestamp (2026-01-01 00:00:00 UTC).
+pub const TESTNET_GENESIS_TIMESTAMP: u64 = 1_767_225_600;
+/// Mainnet genesis timestamp (2027-01-01 00:00:00 UTC, per CHAIN_PARAMS.md).
+pub const MAINNET_GENESIS_TIMESTAMP: u64 = 1_798_761_600;
 
 /// Consensus block subsidy: 0 at genesis, 50 pqc from height 2, halving every
 /// 210,000 blocks.
@@ -130,25 +133,47 @@ pub fn block_subsidy(height: u64) -> u64 {
 pub const TESTNET_GENESIS_HASH: &str =
     "0000232c6b13eb2af0395e41b365e8ec41fe8ef5ef7788d5942eb227708fda12";
 
+/// Frozen hashes and nonces of the genesis blocks (CHAIN_PARAMS.md v1.0).
+pub const MAINNET_GENESIS_HASH: &str =
+    "000000ec315809adce1fe3e1d3fe19da6a217e0bf9e09a4aacc25aa3734fa2d6";
+pub const MAINNET_GENESIS_NONCE: u64 = 18_057_015;
+pub const TESTNET_GENESIS_NONCE: u64 = 26_350;
+
 /// Fixed genesis public key for the public testnet (the repository dev key).
-/// Mainnet uses a founder key generated offline; it is not frozen yet.
 pub const TESTNET_GENESIS_PUBKEY_HEX: &str = include_str!("../../pqbit.pk");
 
+/// Founder public key for mainnet. The matching secret key was generated
+/// offline and is NOT in this repository (keys/*.sk is gitignored).
+pub const MAINNET_GENESIS_PUBKEY_HEX: &str = "a1ece35191b9e1bea1f03f0925bd9b8ca80365e4101e4a53faefb7afff57a852d55fc62d1fbeebd1e9a5e92ecff9b070c2b35b5765e60e49177b3743f5366eca9b8e2a55c5ac82225be2030dab22b8d9a52124954ba224de7c111b5703d95437d635aa181c305d78b1b35ae95209c36feda7926f5bdca480cd0b874c8b63dceae02d3039ebc162faa2c35eb1a1014c7b313a0dd0cee65588cab845afe4426dfdb35051cfa5b7da4464ffc1af4499f1a620239109708b9d40671a653391162a325a15c7aee77082c29dad9e1d2dd9f38f38c8e66c64a393665f5fc69624d00ce593817873e5a18fad02ab12c4badf1625fc94302cde76bcef7b4fd087670842ab22b903165c11d1db88ed43986f9064c7daea2bf19ee22117216ee989407cdd1a2e94c2b491a9b0d12aa0a85169dbde5a7785318ac5b7aec975c1460034602032c434170ee3675e999f91373b151604f575f9bda128f8fbb4dc0d3e563f4656dcccac3eb7592644be44f00b653129d1deb8be8f599dc52b7c7b13e1dcff1a4fdcc213bbd28aa8f10ad0bbecacbef63a25515e29fff7de3f9da915bb6609f4316884213b576e9b6939a26b7326b14e61cacf0d0d501baa61ae69585b39fd9c63aaf9bcdf5e6d1557321f51b330f9a14f08caedcaa8ec527711d32fa295246d4cd1def5bbb2648fdd610edd1e7d7026bf87badb49e8180b611065be1624c02d0ed869a9318d2a8b4e9fdf12fc128eefde4892bef22048b874fc816f1207cb892b709342b93d0ef6a921e9c0f8356bc4170c2417d354482651f058798ef1e6148cffccdc16acd8eb07f02d628f9a73844b7065987796acb7f5caa62c9598d7751277dcff3716b9d9078cb5689e1e2830ea04b8fe8b60210e637f3dcb52bc689a3f3faf1bde317cb447d671624564740d125d0e2a74d1439ccdbb5acfcbcf47c4a59c0e97bcab179a628d30e8d8d6eb0e79662e6d1edce7815498a327d1bc19d00c1be9c37557b5f639884bf9f58ff6cfa6b10b4c116a2d5fa0d947b3c4dee2619a1bc8361c42b1d661ec0cde2fd8b8e4943084c3fc4af38c6e7d1cd7455a0ccb34369210ac9cc9e63ea7c8190773ed1bb1325639ad36ec170d1025bee6ae4cfef28737754835e6bf3bd16f72318802bb4cbdf48c836564e2c97f228e1cfebb9032b53eaaf8b0dbbe0fcd1e2c039fae8dc9fa31c6c25e6450fd1d71e4b613c3ec518e306a8b79516fbe39bb73ba0bdf47c2898acfbd05a11b38270b00ae99c00d9841ad8eed5850d18bc3448ed712cfbe0ee76206ec4ac969c04c18a319edaf2cf3571587fdae0279cf727f037f92771bf378402b1bb6c9f61b9211abc6e463a84dc5326d2f8687181e254f78f20040f58f776e6bb09684b1cddea34c1f478289fe97a7def4b3950c030e895e616933a38143d7a39ddf4b2cb9c37363c374ff083a95e6b612be9505460ed9a8a1835695a16e0863cb38e3365378964f31513b162ee20acfa45cb88d711755778a1ec7857e436306a3c20f9e0bc909309d19608f7c08cddb52bed28848908fffe338c5409a4e62d020706e2c217467278beca4b356a778ed4de8b389ad26f8da48fe754cbf14166839bc517864b7a339f4b1077ce00803eeb6e4afaa00046524e81c934491bdb4af8232a0845211c6e114f7c778bf5a84ee6c83362290660f4bd9a0de3b2c8e36b121debb9aaa94c10ba92446272e0f5d51396e5a8a995e6b5829e30d4aeb179f007c113361b48591467b90ba003b676fe3f346589c3df3576f660efd5d3e25be8ab93bf46d6def884505cbd22860776c11acb44383ac02d0e00df3f012ec1eb969f92851af706cbacbe90c4881c6ce";
+
+/// Genesis timestamp for a network.
+pub const fn genesis_timestamp(network: Network) -> u64 {
+    match network {
+        Network::Mainnet => MAINNET_GENESIS_TIMESTAMP,
+        Network::Testnet => TESTNET_GENESIS_TIMESTAMP,
+    }
+}
+
 /// Deterministic genesis block (height 1, zero subsidy, fixed timestamp).
+/// Nonce and hash are frozen constants; PoW is checked by tests and peers.
 pub fn genesis_block(network: Network) -> Block {
-    let pk = hex::decode(TESTNET_GENESIS_PUBKEY_HEX.trim()).expect("genesis pubkey hex");
+    let (raw, nonce) = match network {
+        Network::Mainnet => (MAINNET_GENESIS_PUBKEY_HEX, MAINNET_GENESIS_NONCE),
+        Network::Testnet => (TESTNET_GENESIS_PUBKEY_HEX, TESTNET_GENESIS_NONCE),
+    };
+    let pk = hex::decode(raw.trim()).expect("genesis pubkey hex");
     let mut blk = Block {
         height: 1,
         prev_hash: String::new(),
-        timestamp: GENESIS_TIMESTAMP,
+        timestamp: genesis_timestamp(network),
         transactions: vec![coinbase(pk, 0, 1)],
         utxo_root: String::new(),
-        nonce: 0,
+        nonce,
     };
     let mut probe = ChainState::new_with_network(network.id(), 0);
     probe.apply_block(&blk, 0).expect("genesis pre-state valid");
     blk.utxo_root = probe.utxo_root();
-    mine_block(blk, network.initial_difficulty(), 200_000_000).expect("mine genesis")
+    blk
 }
 
 /// Maximum tolerated block timestamp ahead of local wall clock (seconds).
@@ -234,6 +259,14 @@ impl Network {
 
     pub const fn address_prefix(self) -> &'static str {
         "pq1"
+    }
+
+    /// Frozen genesis hash published in CHAIN_PARAMS.md.
+    pub const fn genesis_hash(self) -> &'static str {
+        match self {
+            Network::Mainnet => MAINNET_GENESIS_HASH,
+            Network::Testnet => TESTNET_GENESIS_HASH,
+        }
     }
 }
 
@@ -1058,10 +1091,17 @@ fn validate_tx_io(
 }
 
 /// Simple miner: increment nonce until target met.
+/// The header preimage is built once; only the 8 nonce bytes change per try,
+/// so transaction commitments are not re-encoded for every hash.
 pub fn mine_block(mut block: Block, difficulty: u32, max_nonce: u64) -> Option<Block> {
+    let mut preimage = block.header_preimage();
+    let nonce_off = 8 + block.prev_hash.len() + 8;
     for nonce in 0..max_nonce {
-        block.nonce = nonce;
-        if block.meets_target(difficulty) {
+        preimage[nonce_off..nonce_off + 8].copy_from_slice(&nonce.to_le_bytes());
+        let h1 = Sha256::digest(&preimage);
+        let h2 = Sha256::digest(h1);
+        if leading_zero_bits(&h2) >= difficulty as usize {
+            block.nonce = nonce;
             return Some(block);
         }
     }
@@ -2735,7 +2775,28 @@ mod tests {
         assert!(g.meets_target(Network::Testnet.initial_difficulty()));
         assert_eq!(genesis_block(Network::Testnet).hash(), g.hash());
         assert_eq!(g.hash(), TESTNET_GENESIS_HASH);
+        assert_eq!(g.nonce, TESTNET_GENESIS_NONCE);
         let (st, _) = ChainState::from_genesis(Network::Testnet);
+        assert_eq!(st.tip_height, 1);
+        assert_eq!(st.total_supply, 0);
+    }
+
+    #[test]
+    fn mainnet_genesis_is_frozen() {
+        let g = genesis_block(Network::Mainnet);
+        assert_eq!(g.height, 1);
+        assert_eq!(g.timestamp, MAINNET_GENESIS_TIMESTAMP);
+        assert_eq!(g.timestamp, 1_798_761_600);
+        assert_eq!(g.transactions[0].outputs[0].value, 0);
+        assert_eq!(
+            g.transactions[0].outputs[0].pubkey,
+            hex::decode(MAINNET_GENESIS_PUBKEY_HEX).unwrap()
+        );
+        assert!(g.meets_target(Network::Mainnet.initial_difficulty()));
+        assert_eq!(genesis_block(Network::Mainnet).hash(), g.hash());
+        assert_eq!(g.hash(), MAINNET_GENESIS_HASH);
+        assert_eq!(g.nonce, MAINNET_GENESIS_NONCE);
+        let (st, _) = ChainState::from_genesis(Network::Mainnet);
         assert_eq!(st.tip_height, 1);
         assert_eq!(st.total_supply, 0);
     }
