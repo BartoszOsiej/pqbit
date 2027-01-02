@@ -1,5 +1,8 @@
 # pqbit Genesis Parameters — DRAFT v0.1 (open review)
 
+> **See also:** [CHAIN_PARAMS.md](CHAIN_PARAMS.md) — v1.0 proposal for the mainnet
+> freeze (network IDs, fixed genesis, coinbase maturity, address format).
+
 > **Status: DRAFT.** Nothing here is final. This document exists so the community
 > can tear it apart **before** genesis, not after. Comment via GitHub Issues on
 > [BartoszOsiej/pqbit](https://github.com/BartoszOsiej/pqbit) or Telegram [@hartwell_info](https://t.me/hartwell_info).
