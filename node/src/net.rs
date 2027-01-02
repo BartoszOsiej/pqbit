@@ -693,8 +693,10 @@ pub struct NodeState {
     pub network: crate::chain::Network,
     /// The addr we advertise to peers ("ip:port" they can dial back).
     pub listen: String,
-    /// Coinbase reward cap (validation parameter).
+    /// Coinbase reward cap (validation parameter for test fixtures).
     pub reward: u64,
+    /// When true, validate/mine with block_subsidy(height) instead of `reward`.
+    pub consensus_reward: bool,
     /// Hash-indexed validated block store + bounded fork stash (reorg v2).
     pub blocks: Arc<Mutex<BlockStore>>,
     /// The authoritative chain state (UTXO set + tip).
@@ -715,6 +717,14 @@ pub struct NodeState {
 }
 
 impl NodeState {
+    pub fn reward_at(&self, height: u64) -> u64 {
+        if self.consensus_reward {
+            crate::chain::block_subsidy(height)
+        } else {
+            self.reward
+        }
+    }
+
     pub fn best_height(&self) -> u64 {
         self.chain.lock().expect("chain poisoned").tip_height
     }
@@ -795,7 +805,7 @@ impl NodeState {
             {
                 let mut chain = self.chain.lock().expect("chain poisoned");
                 chain
-                    .apply_block(incoming, self.reward)
+                    .apply_block(incoming, self.reward_at(incoming.height))
                     .map_err(NetError::BadBlock)?;
             }
             self.blocks
@@ -846,9 +856,18 @@ impl NodeState {
         // REORG: undo log roll back to the common prefix, then apply only the
         // new suffix (our difficulty + reward, atomic on failure).
         let disconnected = {
+            let consensus = self.consensus_reward;
+            let base = self.reward;
+            let reward_at = |h: u64| {
+                if consensus {
+                    crate::chain::block_subsidy(h)
+                } else {
+                    base
+                }
+            };
             let mut chain = self.chain.lock().expect("chain poisoned");
             chain
-                .reorg_to(&ordered, &old_branch, self.reward)
+                .reorg_to_with_reward(&ordered, &old_branch, reward_at)
                 .map_err(NetError::BadBlock)?
         };
         let new_hashes: Vec<String> = ordered.iter().map(|b| b.hash()).collect();
@@ -867,7 +886,8 @@ impl NodeState {
                 let mut chain = self.chain.lock().expect("chain poisoned");
                 chain.roll_back_to(common as u64);
                 for old in &old_branch[common..] {
-                    let _ = chain.apply_block(old, self.reward);
+                    let reward = self.reward_at(old.height);
+                    let _ = chain.apply_block(old, reward);
                 }
             }
             let mut store = self.blocks.lock().expect("store poisoned");
@@ -1561,12 +1581,13 @@ pub fn mine_one(state: &NodeState, max_nonce: u64) -> Result<Block, NetError> {
     // a SHORT lock — the PoW loop itself runs lock-free so network handling is
     // never starved by mining. Difficulty comes from the chain state so a
     // retarget at RETARGET_INTERVAL takes effect on the next block.
-    let (tip_height, tip_hash, difficulty, txs, utxo_root) = {
+    let (tip_height, tip_hash, difficulty, next_reward, txs, utxo_root) = {
         let chain = state.chain.lock().expect("chain poisoned");
+        let next_reward = state.reward_at(chain.tip_height + 1);
         let txs = state.pool.lock().expect("pool poisoned").block_package(
             &chain,
             &state.miner_key,
-            state.reward,
+            next_reward,
         );
         let blk = Block {
             height: chain.tip_height + 1,
@@ -1580,7 +1601,7 @@ pub fn mine_one(state: &NodeState, max_nonce: u64) -> Result<Block, NetError> {
         // relax difficulty, and apply the candidate block.
         let mut cloned = chain.clone();
         cloned.difficulty = 0;
-        let root = if cloned.apply_block(&blk, state.reward).is_ok() {
+        let root = if cloned.apply_block(&blk, next_reward).is_ok() {
             cloned.utxo_root()
         } else {
             String::new()
@@ -1589,6 +1610,7 @@ pub fn mine_one(state: &NodeState, max_nonce: u64) -> Result<Block, NetError> {
             chain.tip_height,
             chain.tip_hash.clone(),
             chain.difficulty,
+            next_reward,
             txs,
             root,
         )
@@ -1625,7 +1647,7 @@ pub fn mine_one(state: &NodeState, max_nonce: u64) -> Result<Block, NetError> {
             )
         };
         chain
-            .apply_block(&mined, state.reward)
+            .apply_block(&mined, next_reward)
             .map_err(NetError::BadBlock)?;
         state
             .blocks
@@ -1785,6 +1807,7 @@ mod tests {
             network: crate::chain::Network::Mainnet,
             listen: listen.to_string(),
             reward: REWARD,
+            consensus_reward: false,
             blocks: Arc::new(Mutex::new(BlockStore::from_canonical(blocks))),
             chain: Arc::new(Mutex::new(chain)),
             book: Arc::new(Mutex::new(AddrBook::new())),
@@ -3129,5 +3152,14 @@ mod tests {
                 other.map(|m| m.kind)
             ),
         }
+    }
+
+    #[test]
+    fn consensus_reward_follows_height_schedule() {
+        let mut node = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.31:18444");
+        node.consensus_reward = true;
+        assert_eq!(node.reward_at(1), 0);
+        assert_eq!(node.reward_at(2), 50 * 100_000_000);
+        assert_eq!(node.reward_at(210_002), 25 * 100_000_000);
     }
 }

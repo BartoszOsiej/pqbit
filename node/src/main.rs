@@ -999,6 +999,7 @@ key signs spends. Re-run with --write to store as files."
                 network: net,
                 listen: listen.clone(),
                 reward: chain::block_subsidy(2),
+                consensus_reward: true,
                 blocks: Arc::clone(&store),
                 chain: std::sync::Arc::new(std::sync::Mutex::new(st)),
                 book: std::sync::Arc::new(std::sync::Mutex::new(match &peers_file {

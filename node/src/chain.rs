@@ -867,11 +867,22 @@ impl ChainState {
     /// block fails validation. Only blocks after the common prefix are
     /// validated/applied — O(divergence), not O(chain length).
     /// Returns the number of disconnected canonical blocks.
+    #[allow(dead_code)]
     pub fn reorg_to(
         &mut self,
         branch: &[Block],
         old_branch: &[Block],
         reward: u64,
+    ) -> Result<usize, NodeError> {
+        self.reorg_to_with_reward(branch, old_branch, |_| reward)
+    }
+
+    /// Reorg using a height-dependent subsidy function (mainnet/testnet).
+    pub fn reorg_to_with_reward<F: Fn(u64) -> u64>(
+        &mut self,
+        branch: &[Block],
+        old_branch: &[Block],
+        reward_at: F,
     ) -> Result<usize, NodeError> {
         if branch.is_empty() || branch[0].height != 1 || !branch[0].prev_hash.is_empty() {
             return Err(NodeError::BadPrevHash);
@@ -890,7 +901,7 @@ impl ChainState {
         let disconnected = self.roll_back_to(common as u64);
         let mut applied: Vec<Block> = Vec::new();
         for b in &branch[common..] {
-            if let Err(e) = self.apply_block(b, reward) {
+            if let Err(e) = self.apply_block(b, reward_at(b.height)) {
                 // Undo the new blocks accepted so far, then re-apply the
                 // previously canonical suffix (both were valid when applied).
                 for _ in 0..applied.len() {
@@ -898,7 +909,7 @@ impl ChainState {
                 }
                 if old_branch.len() > common {
                     for old in &old_branch[common..] {
-                        let _ = self.apply_block(old, reward);
+                        let _ = self.apply_block(old, reward_at(old.height));
                     }
                 }
                 return Err(e);
