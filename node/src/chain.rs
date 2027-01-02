@@ -125,6 +125,11 @@ pub fn block_subsidy(height: u64) -> u64 {
     }
 }
 
+/// Frozen hash of the testnet v2 genesis block.
+#[allow(dead_code)]
+pub const TESTNET_GENESIS_HASH: &str =
+    "0000232c6b13eb2af0395e41b365e8ec41fe8ef5ef7788d5942eb227708fda12";
+
 /// Fixed genesis public key for the public testnet (the repository dev key).
 /// Mainnet uses a founder key generated offline; it is not frozen yet.
 pub const TESTNET_GENESIS_PUBKEY_HEX: &str = include_str!("../../pqbit.pk");
@@ -2718,6 +2723,7 @@ mod tests {
         assert_eq!(g.transactions[0].outputs[0].value, 0);
         assert!(g.meets_target(Network::Testnet.initial_difficulty()));
         assert_eq!(genesis_block(Network::Testnet).hash(), g.hash());
+        assert_eq!(g.hash(), TESTNET_GENESIS_HASH);
         let (st, _) = ChainState::from_genesis(Network::Testnet);
         assert_eq!(st.tip_height, 1);
         assert_eq!(st.total_supply, 0);
