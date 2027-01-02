@@ -105,6 +105,47 @@ pub fn coinbase(pubkey: Vec<u8>, reward: u64, height: u64) -> Transaction {
     }
 }
 
+/// Supply cap and emission schedule (CHAIN_PARAMS.md §3).
+pub const MAX_SUPPLY: u64 = 21_000_000 * 100_000_000;
+pub const INITIAL_SUBSIDY: u64 = 50 * 100_000_000;
+pub const HALVING_INTERVAL: u64 = 210_000;
+pub const GENESIS_TIMESTAMP: u64 = 1_767_225_600;
+
+/// Consensus block subsidy: 0 at genesis, 50 pqc from height 2, halving every
+/// 210,000 blocks.
+pub fn block_subsidy(height: u64) -> u64 {
+    if height <= 1 {
+        return 0;
+    }
+    let halvings = (height - 2) / HALVING_INTERVAL;
+    if halvings >= 64 {
+        0
+    } else {
+        INITIAL_SUBSIDY >> halvings
+    }
+}
+
+/// Fixed genesis public key for the public testnet (the repository dev key).
+/// Mainnet uses a founder key generated offline; it is not frozen yet.
+pub const TESTNET_GENESIS_PUBKEY_HEX: &str = include_str!("../../pqbit.pk");
+
+/// Deterministic genesis block (height 1, zero subsidy, fixed timestamp).
+pub fn genesis_block(network: Network) -> Block {
+    let pk = hex::decode(TESTNET_GENESIS_PUBKEY_HEX.trim()).expect("genesis pubkey hex");
+    let mut blk = Block {
+        height: 1,
+        prev_hash: String::new(),
+        timestamp: GENESIS_TIMESTAMP,
+        transactions: vec![coinbase(pk, 0, 1)],
+        utxo_root: String::new(),
+        nonce: 0,
+    };
+    let mut probe = ChainState::new_with_network(network.id(), 0);
+    probe.apply_block(&blk, 0).expect("genesis pre-state valid");
+    blk.utxo_root = probe.utxo_root();
+    mine_block(blk, network.initial_difficulty(), 200_000_000).expect("mine genesis")
+}
+
 /// Maximum tolerated block timestamp ahead of local wall clock (seconds).
 /// Bounds how far a miner can push timestamps into the future.
 pub const MAX_FUTURE_SKEW_SECS: u64 = 2 * 3600;
@@ -513,6 +554,14 @@ impl ChainState {
         }
     }
 
+    /// Start a fresh chain with the fixed genesis block applied at height 1.
+    pub fn from_genesis(network: Network) -> (Self, Block) {
+        let g = genesis_block(network);
+        let mut st = Self::new_with_network(network.id(), network.initial_difficulty());
+        st.apply_block(&g, 0).expect("genesis valid");
+        (st, g)
+    }
+
     #[cfg(test)]
     pub fn test_new_with_network(network_id: u32, difficulty: u32) -> Self {
         Self {
@@ -644,6 +693,9 @@ impl ChainState {
             .total_supply
             .checked_add(minted)
             .ok_or(NodeError::Overspend)?;
+        if new_supply > MAX_SUPPLY {
+            return Err(NodeError::Overspend);
+        }
         // State commitment: a non-empty root must match the UTXO set that
         // results from applying this block. Empty roots are allowed for legacy
         // and test blocks; every mined block carries a real root.
@@ -2646,5 +2698,28 @@ mod tests {
         let blk2 = mine_block(blk2, st.difficulty, 1_000_000).unwrap();
         assert_eq!(st.apply_block(&blk2, 50), Err(NodeError::ImmatureCoinbase));
         assert_eq!(st.tip_height, 1);
+    }
+
+    #[test]
+    fn subsidy_schedule_matches_genesis_params() {
+        assert_eq!(block_subsidy(1), 0, "genesis mints nothing");
+        assert_eq!(block_subsidy(2), 50 * 100_000_000);
+        assert_eq!(block_subsidy(210_001), 50 * 100_000_000);
+        assert_eq!(block_subsidy(210_002), 25 * 100_000_000);
+        assert_eq!(block_subsidy(u64::MAX), 0);
+    }
+
+    #[test]
+    fn testnet_genesis_is_deterministic_and_valid() {
+        let g = genesis_block(Network::Testnet);
+        assert_eq!(g.height, 1);
+        assert!(g.prev_hash.is_empty());
+        assert_eq!(g.transactions.len(), 1);
+        assert_eq!(g.transactions[0].outputs[0].value, 0);
+        assert!(g.meets_target(Network::Testnet.initial_difficulty()));
+        assert_eq!(genesis_block(Network::Testnet).hash(), g.hash());
+        let (st, _) = ChainState::from_genesis(Network::Testnet);
+        assert_eq!(st.tip_height, 1);
+        assert_eq!(st.total_supply, 0);
     }
 }

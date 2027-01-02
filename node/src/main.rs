@@ -466,11 +466,21 @@ fn main() {
             network,
         } => {
             let net = network.network();
+            if net == Network::Mainnet {
+                eprintln!("mainnet genesis is not frozen yet; use --network testnet");
+                std::process::exit(1);
+            }
+            let _ = reward;
             println!("pqbit-node :: miner ({:?})", net);
             println!("  difficulty : {difficulty} leading zero bits");
-            println!("  reward     : {reward} pq-sats / block");
+            println!(
+                "  subsidy    : {} pq-sats / block from height 2",
+                chain::INITIAL_SUBSIDY
+            );
             println!();
-            let mut st = ChainState::new_with_network(net.id(), difficulty);
+            let (mut st, genesis) = ChainState::from_genesis(net);
+            st.difficulty = difficulty;
+            println!("  genesis    : {} (height 1, subsidy 0)", genesis.hash());
             let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
             let payout_pk: Vec<u8> = match &payout {
                 Some(h) => address_decode(h).expect("payout address"),
@@ -478,30 +488,28 @@ fn main() {
             };
             let t0 = std::time::Instant::now();
             for i in 1..=blocks {
+                let height = st.tip_height + 1;
+                let rewd = chain::block_subsidy(height);
                 let mut blk = Block {
-                    height: st.tip_height + 1,
+                    height,
                     prev_hash: st.tip_hash.clone(),
                     timestamp: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
                         .as_secs(),
-                    transactions: vec![chain::coinbase(
-                        payout_pk.clone(),
-                        reward,
-                        st.tip_height + 1,
-                    )],
+                    transactions: vec![chain::coinbase(payout_pk.clone(), rewd, height)],
                     utxo_root: String::new(),
 
                     nonce: 0,
                 };
                 let mut cloned = st.clone();
                 cloned.difficulty = 0;
-                let _ = cloned.apply_block(&blk, reward);
+                let _ = cloned.apply_block(&blk, rewd);
                 blk.utxo_root = cloned.utxo_root();
-                let mined = mine_block(blk, difficulty, 200_000_000).expect("mining budget");
+                let mined = mine_block(blk, st.difficulty, 200_000_000).expect("mining budget");
                 let h = mined.hash();
                 let took = t0.elapsed().as_secs_f64();
-                st.apply_block(&mined, reward).expect("valid block");
+                st.apply_block(&mined, rewd).expect("valid block");
                 println!(
                     "  block {i:>3}  hash={}…  nonce={:>10}  supply={}  ({:.1}s total)",
                     &h[..16],
@@ -870,6 +878,11 @@ key signs spends. Re-run with --write to store as files."
             network,
         } => {
             let net = network.network();
+            if net == Network::Mainnet {
+                eprintln!("mainnet genesis is not frozen yet; use --network testnet");
+                std::process::exit(1);
+            }
+            let _ = reward;
             println!(
                 "pqbit-node :: p2p peer ({:?}, phase 3 — gossip: addr exchange + push/pull)",
                 net
@@ -879,7 +892,9 @@ key signs spends. Re-run with --write to store as files."
                 blocks, difficulty, listen
             );
             println!();
-            let mut st = ChainState::new_with_network(net.id(), difficulty);
+            let (mut st, genesis) = ChainState::from_genesis(net);
+            st.difficulty = difficulty;
+            println!("  genesis    : {} (height 1, subsidy 0)", genesis.hash());
             let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
             let payout_pk: Vec<u8> = match &payout {
                 Some(h) => address_decode(h).expect("payout address"),
@@ -892,11 +907,26 @@ key signs spends. Re-run with --write to store as files."
                 Some(p) => {
                     let path = std::path::Path::new(p);
                     let res = persist::BlockLog::load(path).expect("read chain log");
-                    for blk in &res.blocks {
-                        st.apply_block(blk, reward).expect("stored block invalid");
+                    if !res.blocks.is_empty() {
+                        if res.blocks[0].hash() != genesis.hash() {
+                            eprintln!("chain file genesis does not match testnet v2 genesis");
+                            std::process::exit(1);
+                        }
+                        let mut replay =
+                            ChainState::new_with_network(net.id(), net.initial_difficulty());
+                        for blk in &res.blocks {
+                            replay
+                                .apply_block(blk, chain::block_subsidy(blk.height))
+                                .expect("stored block invalid");
+                        }
+                        st = replay;
+                        loaded_blocks = res.blocks;
                     }
-                    loaded_blocks = res.blocks;
-                    let log = persist::BlockLog::open(path).expect("open chain log");
+                    let mut log = persist::BlockLog::open(path).expect("open chain log");
+                    if loaded_blocks.is_empty() {
+                        log.append(&genesis).expect("append genesis to chain log");
+                        loaded_blocks.push(genesis.clone());
+                    }
                     println!(
                         "  chain store: {p} ({} blocks replayed, {} B torn tail repaired)",
                         loaded_blocks.len(),
@@ -904,36 +934,37 @@ key signs spends. Re-run with --write to store as files."
                     );
                     Some(log)
                 }
-                None => None,
+                None => {
+                    loaded_blocks.push(genesis.clone());
+                    None
+                }
             };
             let chain_log = std::sync::Arc::new(std::sync::Mutex::new(log_opt));
             let store: std::sync::Arc<std::sync::Mutex<store::BlockStore>> = std::sync::Arc::new(
                 std::sync::Mutex::new(store::BlockStore::from_canonical(loaded_blocks)),
             );
             for i in 1..=blocks {
+                let height = st.tip_height + 1;
+                let rewd = chain::block_subsidy(height);
                 let mut blk = chain::Block {
-                    height: st.tip_height + 1,
+                    height,
                     prev_hash: st.tip_hash.clone(),
                     timestamp: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
                         .as_secs(),
-                    transactions: vec![chain::coinbase(
-                        payout_pk.clone(),
-                        reward,
-                        st.tip_height + 1,
-                    )],
+                    transactions: vec![chain::coinbase(payout_pk.clone(), rewd, height)],
                     utxo_root: String::new(),
 
                     nonce: 0,
                 };
                 let mut cloned = st.clone();
                 cloned.difficulty = 0;
-                let _ = cloned.apply_block(&blk, reward);
+                let _ = cloned.apply_block(&blk, rewd);
                 blk.utxo_root = cloned.utxo_root();
                 let mined =
                     chain::mine_block(blk, st.difficulty, 200_000_000).expect("mining budget");
-                st.apply_block(&mined, reward).expect("valid block");
+                st.apply_block(&mined, rewd).expect("valid block");
                 store.lock().expect("store").push_canonical(mined.clone());
                 if let Some(log) = chain_log.lock().expect("log poisoned").as_mut() {
                     log.append(&mined).expect("append block to chain log");
@@ -967,7 +998,7 @@ key signs spends. Re-run with --write to store as files."
             let state = net::NodeState {
                 network: net,
                 listen: listen.clone(),
-                reward,
+                reward: chain::block_subsidy(2),
                 blocks: Arc::clone(&store),
                 chain: std::sync::Arc::new(std::sync::Mutex::new(st)),
                 book: std::sync::Arc::new(std::sync::Mutex::new(match &peers_file {
