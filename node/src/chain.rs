@@ -4,7 +4,7 @@
 //! difficulty expressed as leading zero bits, UTXO accounting with ML-DSA-44
 //! spend authorization via pqbit-core. Phase-2 skeleton a real p2p node grows from.
 
-use pqbit_core::{algo_for_pubkey, verify_pq, Transaction, TxIn, TxOut};
+use pqbit_core::{algo_for_pubkey, verify_pq, Transaction, TxIn, TxOut, NETWORK_ID_MAINNET};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -423,6 +423,8 @@ pub struct UndoEntry {
 pub struct ChainState {
     /// key: (txid_hex, vout) -> value + pubkey
     pub utxos: HashMap<UtxoKey, UtxoVal>,
+    /// Network id committed in every transaction sighash.
+    pub network_id: u32,
     pub tip_height: u64,
     pub tip_hash: String,
     pub total_supply: u64,
@@ -433,7 +435,12 @@ pub struct ChainState {
 
 impl ChainState {
     pub fn new(difficulty: u32) -> Self {
+        Self::new_with_network(NETWORK_ID_MAINNET, difficulty)
+    }
+
+    pub fn new_with_network(network_id: u32, difficulty: u32) -> Self {
         Self {
+            network_id,
             difficulty,
             ..Default::default()
         }
@@ -526,7 +533,7 @@ impl ChainState {
                     return Err(NodeError::BadPubKey);
                 }
                 minted = out.value;
-                let key = (hex::encode(tx.sighash()), 0u32);
+                let key = (hex::encode(tx.sighash_with_network(self.network_id)), 0u32);
                 if get_utxo(&self.utxos, &delta, &key).is_some() {
                     return Err(NodeError::DoubleSpend);
                 }
@@ -750,7 +757,7 @@ impl ChainState {
         tx: &Transaction,
         overlay: &HashMap<UtxoKey, UtxoVal>,
     ) -> Result<u64, NodeError> {
-        validate_tx_io(tx, |key| {
+        validate_tx_io(self.network_id, tx, |key| {
             overlay
                 .get(key)
                 .cloned()
@@ -767,7 +774,7 @@ impl ChainState {
         for txin in &tx.inputs {
             self.utxos.remove(&(hex::encode(txin.prev_txid), txin.vout));
         }
-        let txid = hex::encode(tx.sighash());
+        let txid = hex::encode(tx.sighash_with_network(self.network_id));
         for (i, out) in tx.outputs.iter().enumerate() {
             self.utxos
                 .insert((txid.clone(), i as u32), (out.value, out.pubkey.clone()));
@@ -782,8 +789,8 @@ impl ChainState {
         tx: &Transaction,
         delta: &mut HashMap<UtxoKey, Option<UtxoVal>>,
     ) -> Result<u64, NodeError> {
-        let fee = validate_tx_io(tx, |key| get_utxo(&self.utxos, delta, key))?;
-        let sighash = tx.sighash();
+        let fee = validate_tx_io(self.network_id, tx, |key| get_utxo(&self.utxos, delta, key))?;
+        let sighash = tx.sighash_with_network(self.network_id);
         for txin in &tx.inputs {
             let key = (hex::encode(txin.prev_txid), txin.vout);
             if delta.get(&key) == Some(&None) {
@@ -807,6 +814,7 @@ impl ChainState {
 /// outputs. `lookup` abstracts the committed set vs. an in-block delta.
 /// Returns the fee (`input_sum - output_sum`) left for the miner.
 fn validate_tx_io(
+    network_id: u32,
     tx: &Transaction,
     lookup: impl Fn(&UtxoKey) -> Option<UtxoVal>,
 ) -> Result<u64, NodeError> {
@@ -816,7 +824,7 @@ fn validate_tx_io(
     if tx.inputs.is_empty() || tx.outputs.is_empty() {
         return Err(NodeError::Overspend);
     }
-    let sighash = tx.sighash();
+    let sighash = tx.sighash_with_network(network_id);
     let mut seen_inputs: HashSet<UtxoKey> = HashSet::with_capacity(tx.inputs.len());
     let mut input_sum = 0u64;
     for txin in &tx.inputs {
@@ -2364,5 +2372,52 @@ mod tests {
         .unwrap();
         assert_eq!(st.apply_block(&blk, 50), Err(NodeError::DoubleSpend));
         assert_eq!(st.total_supply, 50);
+    }
+
+    #[test]
+    fn spend_signed_for_other_network_is_rejected() {
+        use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new_with_network(pqbit_core::NETWORK_ID_TESTNET, 4);
+        let cb = Block {
+            height: 1,
+            prev_hash: String::new(),
+            timestamp: 1_700_000_000,
+            transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+            utxo_root: String::new(),
+            nonce: 0,
+        };
+        let cb = mine_block(cb, 4, 1_000_000).unwrap();
+        st.apply_block(&cb, 50).unwrap();
+        let prev = cb.transactions[0].sighash_with_network(pqbit_core::NETWORK_ID_TESTNET);
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: prev,
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 40,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        // Signature made for mainnet must not authorize a testnet spend.
+        spend.inputs[0].signature = sign_pq(
+            SigAlgo::MlDsa44,
+            &a.secret_key.bytes,
+            &spend.sighash_with_network(pqbit_core::NETWORK_ID_MAINNET),
+        )
+        .unwrap();
+        assert_eq!(st.validate_spend(&spend), Err(NodeError::BadSignature));
+        spend.inputs[0].signature = sign_pq(
+            SigAlgo::MlDsa44,
+            &a.secret_key.bytes,
+            &spend.sighash_with_network(pqbit_core::NETWORK_ID_TESTNET),
+        )
+        .unwrap();
+        assert!(st.validate_spend(&spend).is_ok());
     }
 }

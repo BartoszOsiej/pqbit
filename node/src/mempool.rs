@@ -58,6 +58,8 @@ pub struct Mempool {
     children: HashMap<String, Vec<String>>,
     /// Node policy: minimum fee*1e6/weight accepted for relay (0 = any fee).
     min_feerate: u128,
+    /// Network id used to derive transaction ids (mainnet = 1).
+    network_id: u32,
 }
 
 #[derive(Debug)]
@@ -101,7 +103,16 @@ impl Mempool {
             created: HashMap::new(),
             children: HashMap::new(),
             min_feerate: 0,
+            network_id: pqbit_core::NETWORK_ID_MAINNET,
         }
+    }
+
+    fn txid(&self, tx: &Transaction) -> String {
+        hex::encode(tx.sighash_with_network(self.network_id))
+    }
+
+    pub fn set_network_id(&mut self, network_id: u32) {
+        self.network_id = network_id;
     }
 
     /// Set the node's minimum relay feerate in pq-sats per 1e6 weight units
@@ -117,7 +128,8 @@ impl Mempool {
     /// feerate is strictly higher, so the validated parent chain always
     /// survives and free/low-fee churn cannot displace paying transactions.
     pub fn accept(&mut self, tx: &Transaction, chain: &ChainState) -> Result<(), MempoolError> {
-        let txid = hex::encode(tx.sighash());
+        self.network_id = chain.network_id;
+        let txid = self.txid(tx);
         if self.txs.contains_key(&txid) {
             return Err(MempoolError::Duplicate);
         }
@@ -333,10 +345,7 @@ impl Mempool {
 
     /// Fee left by a pooled transaction (input_sum - output_sum).
     pub fn fee_of(&self, tx: &Transaction) -> u64 {
-        self.fees
-            .get(&hex::encode(tx.sighash()))
-            .copied()
-            .unwrap_or(0)
+        self.fees.get(&self.txid(tx)).copied().unwrap_or(0)
     }
 
     pub fn get(&self, txid: &str) -> Option<&Transaction> {
@@ -380,7 +389,7 @@ impl Mempool {
                         self.created.remove(&key);
                     }
                 }
-                let txid = hex::encode(t.sighash());
+                let txid = hex::encode(t.sighash_with_network(self.network_id));
                 for kids in self.children.values_mut() {
                     kids.retain(|k| k != &txid);
                 }
@@ -400,7 +409,7 @@ impl Mempool {
     }
 
     fn remove_mined_one(&mut self, tx: &Transaction) {
-        let txid = hex::encode(tx.sighash());
+        let txid = self.txid(tx);
         // Detach from parent's child list before unlinking children.
         for kids in self.children.values_mut() {
             kids.retain(|k| k != &txid);

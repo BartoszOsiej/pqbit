@@ -9,6 +9,11 @@ pub use bitcoinpqc::KeyPair;
 use bitcoinpqc::{Algorithm, PublicKey, SecretKey, Signature};
 use std::fmt;
 
+/// Network id committed in every transaction sighash (mainnet = 1).
+pub const NETWORK_ID_MAINNET: u32 = 1;
+/// Network id for the public testnet (wire v5).
+pub const NETWORK_ID_TESTNET: u32 = 2;
+
 /// Signature algorithms supported at genesis. Both are NIST FIPS standards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigAlgo {
@@ -105,9 +110,14 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    /// Canonical pre-signature serialization (sighash basis).
-    pub fn sighash_preimage(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(4 + self.inputs.len() * 44 + self.outputs.len() * 40 + 4);
+    /// Canonical pre-signature serialization bound to a network id (sighash basis).
+    ///
+    /// The 4-byte little-endian network id is the first field, so a signature
+    /// made for mainnet is invalid on testnet and vice versa.
+    pub fn sighash_preimage_with_network(&self, network_id: u32) -> Vec<u8> {
+        let mut buf =
+            Vec::with_capacity(4 + 4 + self.inputs.len() * 44 + self.outputs.len() * 40 + 4);
+        buf.extend_from_slice(&network_id.to_le_bytes());
         buf.extend_from_slice(&self.version.to_le_bytes());
         for txin in &self.inputs {
             buf.extend_from_slice(&txin.prev_txid);
@@ -122,20 +132,30 @@ impl Transaction {
         buf
     }
 
-    /// Sighash (double SHA-256 of the preimage).
+    /// Canonical pre-signature serialization for the default mainnet id (`1`).
+    pub fn sighash_preimage(&self) -> Vec<u8> {
+        self.sighash_preimage_with_network(NETWORK_ID_MAINNET)
+    }
+
+    /// Sighash (double SHA-256 of the preimage) bound to `network_id`.
     ///
     /// Deliberately excludes signatures: this is both the signing message and
     /// the non-malleable outpoint txid used by UTXO keys.
-    pub fn sighash(&self) -> [u8; 32] {
+    pub fn sighash_with_network(&self, network_id: u32) -> [u8; 32] {
         use bitcoin::hashes::{sha256d::Hash, Hash as _};
-        let h = Hash::hash(&self.sighash_preimage());
+        let h = Hash::hash(&self.sighash_preimage_with_network(network_id));
         *h.as_byte_array()
     }
 
-    /// Canonical full-transaction serialization, including every witness
-    /// signature (length-prefixed) after the pre-signature fields.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut buf = self.sighash_preimage();
+    /// Sighash for the default mainnet id (`1`).
+    pub fn sighash(&self) -> [u8; 32] {
+        self.sighash_with_network(NETWORK_ID_MAINNET)
+    }
+
+    /// Canonical full-transaction serialization bound to `network_id`,
+    /// including every witness signature after the pre-signature fields.
+    pub fn encode_with_network(&self, network_id: u32) -> Vec<u8> {
+        let mut buf = self.sighash_preimage_with_network(network_id);
         for txin in &self.inputs {
             buf.extend_from_slice(&(txin.signature.len() as u32).to_le_bytes());
             buf.extend_from_slice(&txin.signature);
@@ -143,11 +163,17 @@ impl Transaction {
         buf
     }
 
+    /// Canonical full-transaction serialization for the default mainnet id (`1`).
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_with_network(NETWORK_ID_MAINNET)
+    }
+
     /// SHA-256d commitment to the *entire* transaction including signatures.
     ///
     /// Block headers/PoW commit this value, so signature bytes cannot be
     /// swapped in a block without changing the block hash and invalidating its
-    /// proof of work. Outpoint txids stay on `sighash()` (malleability-resistant).
+    /// proof of work. Outpoint txids stay on the network-bound sighash
+    /// (malleability-resistant).
     pub fn tx_commitment(&self) -> [u8; 32] {
         use bitcoin::hashes::{sha256d::Hash, Hash as _};
         let h = Hash::hash(&self.encode());
@@ -298,6 +324,26 @@ mod tests {
             Some(SigAlgo::SlhDsaSha2_128s)
         );
         assert_eq!(algo_for_sig_len(64), None);
+    }
+
+    #[test]
+    fn sighash_is_network_bound() {
+        let mut tx = Transaction::default();
+        tx.inputs.push(TxIn {
+            prev_txid: [7u8; 32],
+            vout: 0,
+            signature: vec![],
+        });
+        tx.outputs.push(TxOut {
+            value: 100_000_000,
+            pubkey: vec![1u8; ML_DSA_44_PK_BYTES],
+        });
+        assert_ne!(
+            tx.sighash_with_network(NETWORK_ID_MAINNET),
+            tx.sighash_with_network(NETWORK_ID_TESTNET),
+            "mainnet and testnet sighashes must differ"
+        );
+        assert_eq!(tx.sighash(), tx.sighash_with_network(NETWORK_ID_MAINNET));
     }
 
     #[test]
