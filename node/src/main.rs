@@ -111,6 +111,9 @@ enum Cmd {
         /// Path to file with the tx wire-hex (from `send --out`)
         #[arg(long)]
         tx: String,
+        /// Consensus network (testnet default)
+        #[arg(long, value_enum, default_value = "testnet")]
+        network: NetChoice,
     },
     /// Generate a new PQ keypair (a wallet): prints the public key (used as
     /// the payout address in coinbase/outputs) and the secret key.
@@ -176,8 +179,9 @@ enum Cmd {
         difficulty: u32,
         #[arg(long, default_value_t = 50)]
         reward: u64,
-        #[arg(long, default_value = "127.0.0.1:18444")]
-        listen: String,
+        /// Listen address (default: testnet 127.0.0.1:18445, mainnet 18444)
+        #[arg(long)]
+        listen: Option<String>,
         /// Peer address to gossip with (repeatable)
         #[arg(long = "seed")]
         seeds: Vec<String>,
@@ -783,7 +787,8 @@ key signs spends. Re-run with --write to store as files."
                 }
             }
         }
-        Cmd::Broadcast { addr, tx } => {
+        Cmd::Broadcast { addr, tx, network } => {
+            let net = network.network();
             let hex_str = std::fs::read_to_string(&tx)
                 .expect("read tx file")
                 .trim()
@@ -807,7 +812,7 @@ key signs spends. Re-run with --write to store as files."
             net::write_message(
                 &mut stream,
                 net::MSG_HANDSHAKE,
-                &net::encode_handshake(net::MAGIC, net::VERSION, 0),
+                &net::encode_handshake(net.magic(), net::VERSION, 0),
             )
             .unwrap_or_else(|e| {
                 eprintln!("ERROR: handshake write: {e}");
@@ -823,6 +828,13 @@ key signs spends. Re-run with --write to store as files."
                     reply.kind
                 );
                 std::process::exit(1);
+            }
+            match net::decode_handshake(&reply.payload) {
+                Ok((magic, _, _)) if magic == net.magic() => {}
+                _ => {
+                    eprintln!("ERROR: peer is on a different network (expected {net:?})");
+                    std::process::exit(1);
+                }
             }
 
             // push the tx
@@ -882,6 +894,7 @@ key signs spends. Re-run with --write to store as files."
                 eprintln!("mainnet genesis is not frozen yet; use --network testnet");
                 std::process::exit(1);
             }
+            let listen = listen.unwrap_or_else(|| format!("127.0.0.1:{}", net.default_port()));
             let _ = reward;
             println!(
                 "pqbit-node :: p2p peer ({:?}, phase 3 — gossip: addr exchange + push/pull)",
