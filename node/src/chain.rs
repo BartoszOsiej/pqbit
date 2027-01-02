@@ -191,6 +191,9 @@ impl Network {
     }
 }
 
+/// Coinbase outputs become spendable after this many blocks.
+pub const COINBASE_MATURITY: u64 = 100;
+
 /// Target block interval: 5 minutes (300 seconds).
 pub const TARGET_BLOCK_SECS: u64 = 5 * 60;
 /// Difficulty retarget window in blocks: 144 blocks (12 hours at 5 min).
@@ -235,6 +238,7 @@ pub enum NodeError {
     BadCoinbase,
     BadTimestamp,
     BadStateCommitment,
+    ImmatureCoinbase,
 }
 
 impl std::fmt::Display for NodeError {
@@ -257,6 +261,7 @@ impl std::fmt::Display for NodeError {
             NodeError::BadStateCommitment => {
                 "block UTXO commitment does not match the resulting UTXO set"
             }
+            NodeError::ImmatureCoinbase => "coinbase output is not mature yet",
         };
         f.write_str(s)
     }
@@ -458,6 +463,10 @@ pub struct UndoEntry {
     /// Difficulty required for this block (restored on rollback so the
     /// retarget checkpoint at height H is reorg-safe).
     pub prev_difficulty: u32,
+    /// Confirmed coinbase UTXOs spent by this block, with their heights.
+    pub coinbase_spent: Vec<(UtxoKey, u64)>,
+    /// Coinbase UTXO created by this block (at most one).
+    pub coinbase_created: Vec<UtxoKey>,
 }
 
 /// The UTXO set + chain tip state.
@@ -467,6 +476,10 @@ pub struct ChainState {
     pub utxos: HashMap<UtxoKey, UtxoVal>,
     /// Network id committed in every transaction sighash.
     pub network_id: u32,
+    /// Coinbase maturity in blocks (0 only in test fixtures).
+    pub coinbase_maturity: u64,
+    /// Confirmed coinbase UTXO key -> height that created it.
+    pub coinbase_heights: HashMap<UtxoKey, u64>,
     pub tip_height: u64,
     pub tip_hash: String,
     pub total_supply: u64,
@@ -481,6 +494,27 @@ impl ChainState {
     }
 
     pub fn new_with_network(network_id: u32, difficulty: u32) -> Self {
+        Self {
+            network_id,
+            difficulty,
+            coinbase_maturity: COINBASE_MATURITY,
+            ..Default::default()
+        }
+    }
+
+    /// Test fixture: mainnet network id with coinbase maturity disabled so
+    /// tests focused on other consensus rules can spend coinbases immediately.
+    #[cfg(test)]
+    pub fn test_new(difficulty: u32) -> Self {
+        Self {
+            network_id: NETWORK_ID_MAINNET,
+            difficulty,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_new_with_network(network_id: u32, difficulty: u32) -> Self {
         Self {
             network_id,
             difficulty,
@@ -562,6 +596,7 @@ impl ChainState {
         let mut delta: HashMap<UtxoKey, Option<UtxoVal>> = HashMap::new();
         let mut minted = 0u64;
         let mut fees = 0u64;
+        let mut coinbase_key: Option<UtxoKey> = None;
         for (idx, tx) in block.transactions.iter().enumerate() {
             if idx == 0 {
                 // coinbase: no inputs to verify; canonical shape (height bound,
@@ -579,8 +614,20 @@ impl ChainState {
                 if get_utxo(&self.utxos, &delta, &key).is_some() {
                     return Err(NodeError::DoubleSpend);
                 }
+                coinbase_key = Some(key.clone());
                 delta.insert(key, Some((out.value, out.pubkey.clone())));
             } else {
+                for txin in &tx.inputs {
+                    let key = (hex::encode(txin.prev_txid), txin.vout);
+                    if coinbase_key.as_ref() == Some(&key) {
+                        return Err(NodeError::ImmatureCoinbase);
+                    }
+                    if let Some(&h) = self.coinbase_heights.get(&key) {
+                        if block.height < h.saturating_add(self.coinbase_maturity) {
+                            return Err(NodeError::ImmatureCoinbase);
+                        }
+                    }
+                }
                 fees = fees
                     .checked_add(self.apply_spend(tx, &mut delta)?)
                     .ok_or(NodeError::Overspend)?;
@@ -627,6 +674,16 @@ impl ChainState {
             ..Default::default()
         };
         for (k, v) in &delta {
+            if v.is_none() {
+                if let Some(h) = self.coinbase_heights.get(k) {
+                    rec.coinbase_spent.push((k.clone(), *h));
+                }
+            }
+        }
+        if let Some(k) = &coinbase_key {
+            rec.coinbase_created.push(k.clone());
+        }
+        for (k, v) in &delta {
             match self.utxos.get(k) {
                 Some(old) => {
                     // existing key: save original value if removed or overwritten
@@ -651,6 +708,12 @@ impl ChainState {
                     self.utxos.remove(&k);
                 }
             }
+        }
+        for (k, _) in &rec.coinbase_spent {
+            self.coinbase_heights.remove(k);
+        }
+        if let Some(k) = coinbase_key {
+            self.coinbase_heights.insert(k, block.height);
         }
         self.total_supply = new_supply;
         self.tip_height = block.height;
@@ -718,6 +781,12 @@ impl ChainState {
         }
         for (k, v) in &rec.spent {
             self.utxos.insert(k.clone(), v.clone());
+        }
+        for k in &rec.coinbase_created {
+            self.coinbase_heights.remove(k);
+        }
+        for (k, h) in &rec.coinbase_spent {
+            self.coinbase_heights.insert(k.clone(), *h);
         }
         self.tip_height = rec.prev_tip_height;
         self.tip_hash = rec.prev_tip_hash.clone();
@@ -799,6 +868,15 @@ impl ChainState {
         tx: &Transaction,
         overlay: &HashMap<UtxoKey, UtxoVal>,
     ) -> Result<u64, NodeError> {
+        let next_height = self.tip_height + 1;
+        for txin in &tx.inputs {
+            let key = (hex::encode(txin.prev_txid), txin.vout);
+            if let Some(&h) = self.coinbase_heights.get(&key) {
+                if next_height < h.saturating_add(self.coinbase_maturity) {
+                    return Err(NodeError::ImmatureCoinbase);
+                }
+            }
+        }
         validate_tx_io(self.network_id, tx, |key| {
             overlay
                 .get(key)
@@ -814,7 +892,9 @@ impl ChainState {
     pub fn apply_tx_to_utxos(&mut self, tx: &Transaction) -> Result<u64, NodeError> {
         let fee = self.validate_spend(tx)?;
         for txin in &tx.inputs {
-            self.utxos.remove(&(hex::encode(txin.prev_txid), txin.vout));
+            let key = (hex::encode(txin.prev_txid), txin.vout);
+            self.utxos.remove(&key);
+            self.coinbase_heights.remove(&key);
         }
         let txid = hex::encode(tx.sighash_with_network(self.network_id));
         for (i, out) in tx.outputs.iter().enumerate() {
@@ -945,7 +1025,7 @@ mod tests {
 
     #[test]
     fn block_without_coinbase_is_rejected() {
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let empty = Block {
             height: 1,
             prev_hash: String::new(),
@@ -964,7 +1044,7 @@ mod tests {
 
     #[test]
     fn utxo_merkle_proof_roundtrip() {
-        let mut st = ChainState::new(0);
+        let mut st = ChainState::test_new(0);
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let b1 = mine_next(&st, kp.public_key.bytes.clone(), 50);
         st.apply_block(&b1, 50).unwrap();
@@ -981,7 +1061,7 @@ mod tests {
 
     #[test]
     fn state_commitment_is_checked_on_apply() {
-        let mut st = ChainState::new(0);
+        let mut st = ChainState::test_new(0);
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let blk = mine_next(&st, kp.public_key.bytes.clone(), 50);
         let mut tampered = blk.clone();
@@ -994,7 +1074,7 @@ mod tests {
 
     #[test]
     fn genesis_mines_and_applies() {
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let blk = mine_next(&st, kp.public_key.bytes.clone(), 50);
         st.apply_block(&blk, 50).unwrap();
@@ -1039,7 +1119,7 @@ mod tests {
     #[test]
     fn difficulty_retargets_toward_five_minute_blocks() {
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         for h in 1..=RETARGET_INTERVAL {
             let blk = Block {
                 height: h,
@@ -1095,7 +1175,7 @@ mod tests {
     #[test]
     fn slow_window_lowers_difficulty() {
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         for h in 1..=RETARGET_INTERVAL {
             let blk = Block {
                 height: h,
@@ -1119,7 +1199,7 @@ mod tests {
 
     #[test]
     fn pow_rejects_low_work_block() {
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let mut blk = Block {
             height: 1,
@@ -1146,7 +1226,7 @@ mod tests {
     #[test]
     fn spend_requires_valid_pq_signature() {
         // build chain of 2 blocks: miner A mines twice
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         for _ in 0..2 {
             let blk = mine_next(&st, a.public_key.bytes.clone(), 50);
@@ -1197,7 +1277,7 @@ mod tests {
 
     #[test]
     fn tampered_signature_is_rejected() {
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let blk = mine_next(&st, a.public_key.bytes.clone(), 50);
         st.apply_block(&blk, 50).unwrap();
@@ -1241,7 +1321,7 @@ mod tests {
 
     #[test]
     fn double_spend_is_impossible() {
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let blk = mine_next(&st, a.public_key.bytes.clone(), 50);
         st.apply_block(&blk, 50).unwrap();
@@ -1313,7 +1393,7 @@ mod tests {
     fn u64_overflow_cannot_mint_money() {
         use pqbit_core::{sign_pq, TxIn, TxOut};
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         // Two synthetic UTXOs of u64::MAX each: summing inputs used to wrap
         // to 0 in release mode, freeing an arbitrary output.
         let fake_txid = "11".repeat(32);
@@ -1350,7 +1430,7 @@ mod tests {
         assert_eq!(st.validate_spend(&tx), Err(NodeError::Overspend));
 
         // Output-side overflow: two u64::MAX outputs wrap to well below input.
-        let mut st2 = ChainState::new(D);
+        let mut st2 = ChainState::test_new(D);
         st2.utxos
             .insert((fake_txid, 0), (u64::MAX, a.public_key.bytes.clone()));
         let mut tx2 = Transaction {
@@ -1383,7 +1463,7 @@ mod tests {
         use pqbit_core::{sign_pq, TxIn, TxOut};
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let blk1 = mine_next(&st, a.public_key.bytes.clone(), 50);
         st.apply_block(&blk1, 50).unwrap();
         let before = st.utxos.clone();
@@ -1451,7 +1531,7 @@ mod tests {
 
     #[test]
     fn coinbase_must_commit_valid_pq_key() {
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let mut blk = mine_next(&st, vec![0xAB; 10], 50);
         // re-mine after shrinking payload so PoW stays valid
         blk = mine_block(Block { nonce: 0, ..blk }, D, 10_000_000).unwrap();
@@ -1515,7 +1595,7 @@ mod tests {
                 pubkey: vec![0xAB; ML_DSA_44_PK_BYTES],
             });
         }
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         assert_eq!(st.validate_spend(&fat), Err(NodeError::TooHeavy));
 
         // Overweight block (400 real-weight spends > 1,000,000 WU) is rejected.
@@ -1534,7 +1614,7 @@ mod tests {
 
     /// Deterministic coinbase-only chain for reorg/undo tests (cheap D=4).
     fn coinbase_chain(n: u64, seed: u64, pk: &[u8], reward: u64) -> Vec<Block> {
-        let mut st = ChainState::new(4);
+        let mut st = ChainState::test_new(4);
         let mut out = Vec::new();
         for h in 1..=n {
             let blk = Block {
@@ -1554,7 +1634,7 @@ mod tests {
     }
 
     fn reference_state(chain: &[Block], reward: u64) -> ChainState {
-        let mut st = ChainState::new(4);
+        let mut st = ChainState::test_new(4);
         for b in chain {
             st.apply_block(b, reward).expect("apply");
         }
@@ -1727,7 +1807,7 @@ mod tests {
         let ml = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         assert_eq!(slh.public_key.bytes.len(), SLH_DSA_SHA2_128S_PK_BYTES);
 
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let cb = mine_block(
             Block {
                 height: 1,
@@ -1801,7 +1881,7 @@ mod tests {
         let ml = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
 
         // Case A: UTXO commits ML-DSA-44 key, attacker signs with SLH-DSA key.
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let cb_ml = mine_block(
             Block {
                 height: 1,
@@ -1840,7 +1920,7 @@ mod tests {
         assert_eq!(st.validate_spend(&spend), Err(NodeError::BadSignature));
 
         // Case B: UTXO commits SLH-DSA key, attacker signs with ML-DSA key.
-        let mut st2 = ChainState::new(D);
+        let mut st2 = ChainState::test_new(D);
         let cb_slh = mine_block(
             Block {
                 height: 1,
@@ -1981,7 +2061,7 @@ mod tests {
         use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let cb1 = mine_block(
             Block {
                 height: 1,
@@ -2037,7 +2117,7 @@ mod tests {
         assert_eq!(st.balance_of(&a.public_key.bytes), 60);
 
         // Coinbase claiming more than reward + fees is rejected atomically.
-        let mut st2 = ChainState::new(D);
+        let mut st2 = ChainState::test_new(D);
         st2.apply_block(&cb1, 50).unwrap();
         let greedy = mine_block(
             Block {
@@ -2063,7 +2143,7 @@ mod tests {
         use pqbit_core::TxOut;
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let mut cb = coinbase(a.public_key.bytes.clone(), 50, 1);
         cb.outputs.push(TxOut {
             value: 50,
@@ -2091,7 +2171,7 @@ mod tests {
     #[test]
     fn coinbase_must_bind_exact_block_height() {
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         // Height-1 coinbase inside a height-1 block is canonical...
         let cb = coinbase(a.public_key.bytes.clone(), 50, 1);
         assert!(is_canonical_coinbase(&cb, 1));
@@ -2139,7 +2219,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         // Far-future timestamp rejected immediately.
         let far = mine_block(
             Block {
@@ -2220,7 +2300,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         for h in 1..=(MTP_WINDOW as u64) {
             let blk = mine_block(
                 Block {
@@ -2281,7 +2361,7 @@ mod tests {
         use pqbit_core::sign_pq;
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let cb1 = mine_block(
             Block {
                 height: 1,
@@ -2354,7 +2434,7 @@ mod tests {
         use pqbit_core::{sign_pq, TxIn};
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let cb = mine_block(
             Block {
                 height: 1,
@@ -2421,7 +2501,7 @@ mod tests {
         use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
         let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new_with_network(pqbit_core::NETWORK_ID_TESTNET, 4);
+        let mut st = ChainState::test_new_with_network(pqbit_core::NETWORK_ID_TESTNET, 4);
         let cb = Block {
             height: 1,
             prev_hash: String::new(),
@@ -2461,5 +2541,110 @@ mod tests {
         )
         .unwrap();
         assert!(st.validate_spend(&spend).is_ok());
+    }
+
+    #[test]
+    fn coinbase_maturity_enforced_at_100_blocks() {
+        use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new_with_network(pqbit_core::NETWORK_ID_MAINNET, 4);
+        let mut first_txid = [0u8; 32];
+        for h in 1..=100u64 {
+            let blk = Block {
+                height: h,
+                prev_hash: st.tip_hash.clone(),
+                timestamp: 1_700_000_000 + h,
+                transactions: vec![coinbase(a.public_key.bytes.clone(), 50, h)],
+                utxo_root: String::new(),
+                nonce: 0,
+            };
+            let blk = mine_block(blk, st.difficulty, 1_000_000).unwrap();
+            if h == 1 {
+                first_txid = blk.transactions[0].sighash_with_network(st.network_id);
+            }
+            st.apply_block(&blk, 50).unwrap();
+        }
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: first_txid,
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 40,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature = sign_pq(
+            SigAlgo::MlDsa44,
+            &a.secret_key.bytes,
+            &spend.sighash_with_network(st.network_id),
+        )
+        .unwrap();
+        // At tip height 100 the block 1 coinbase is mature for block 101.
+        assert!(st.validate_spend(&spend).is_ok());
+        let blk = Block {
+            height: 101,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_000_101,
+            transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 101), spend],
+            utxo_root: String::new(),
+            nonce: 0,
+        };
+        let blk = mine_block(blk, st.difficulty, 1_000_000).unwrap();
+        assert!(st.apply_block(&blk, 50).is_ok());
+    }
+
+    #[test]
+    fn immature_coinbase_spend_is_rejected() {
+        use pqbit_core::{sign_pq, Transaction, TxIn, TxOut};
+        let a = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let b = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
+        let mut st = ChainState::new_with_network(pqbit_core::NETWORK_ID_MAINNET, 4);
+        let blk1 = Block {
+            height: 1,
+            prev_hash: String::new(),
+            timestamp: 1_700_000_001,
+            transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 1)],
+            utxo_root: String::new(),
+            nonce: 0,
+        };
+        let blk1 = mine_block(blk1, 4, 1_000_000).unwrap();
+        let cb_txid = blk1.transactions[0].sighash_with_network(st.network_id);
+        st.apply_block(&blk1, 50).unwrap();
+        let mut spend = Transaction {
+            version: 1,
+            inputs: vec![TxIn {
+                prev_txid: cb_txid,
+                vout: 0,
+                signature: vec![],
+            }],
+            outputs: vec![TxOut {
+                value: 40,
+                pubkey: b.public_key.bytes.clone(),
+            }],
+            locktime: 0,
+        };
+        spend.inputs[0].signature = sign_pq(
+            SigAlgo::MlDsa44,
+            &a.secret_key.bytes,
+            &spend.sighash_with_network(st.network_id),
+        )
+        .unwrap();
+        assert_eq!(st.validate_spend(&spend), Err(NodeError::ImmatureCoinbase));
+        let blk2 = Block {
+            height: 2,
+            prev_hash: st.tip_hash.clone(),
+            timestamp: 1_700_000_002,
+            transactions: vec![coinbase(a.public_key.bytes.clone(), 50, 2), spend],
+            utxo_root: String::new(),
+            nonce: 0,
+        };
+        let blk2 = mine_block(blk2, st.difficulty, 1_000_000).unwrap();
+        assert_eq!(st.apply_block(&blk2, 50), Err(NodeError::ImmatureCoinbase));
+        assert_eq!(st.tip_height, 1);
     }
 }

@@ -824,7 +824,7 @@ mod tests {
 
     /// Mine one real block paying `kp`, return (state, block).
     fn one_block(kp: &pqbit_core::KeyPair) -> (ChainState, crate::chain::Block) {
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let blk = crate::chain::Block {
             height: st.tip_height + 1,
             prev_hash: st.tip_hash.clone(),
@@ -1021,7 +1021,7 @@ mod tests {
         use crate::chain::block_weight;
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         for h in 1..=2 {
             let blk = crate::chain::Block {
                 height: h,
@@ -1492,7 +1492,7 @@ mod tests {
         use crate::chain::block_weight;
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         for h in 1..=2 {
             let blk = crate::chain::Block {
                 height: h,
@@ -1556,7 +1556,7 @@ mod tests {
         use pqbit_core::{Transaction, TxIn, TxOut};
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let pk = kp.public_key.bytes.clone();
-        let mut chain = ChainState::new(4);
+        let mut chain = ChainState::test_new(4);
         let make_fat = |prev: [u8; 32], pk: &[u8]| Transaction {
             version: 1,
             inputs: vec![TxIn {

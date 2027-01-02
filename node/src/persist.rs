@@ -195,7 +195,7 @@ mod tests {
     }
 
     fn chain_blocks(n: u64, seed: u64, pk: &[u8], reward: u64) -> Vec<Block> {
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let mut out = Vec::new();
         for h in 1..=n {
             let blk = Block {
@@ -215,7 +215,7 @@ mod tests {
     }
 
     fn replay(blocks: &[Block], reward: u64) -> Result<ChainState, NodeError> {
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         for b in blocks {
             st.apply_block(b, reward)?;
         }

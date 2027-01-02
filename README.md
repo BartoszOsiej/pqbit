@@ -21,7 +21,7 @@ Part of [Hartwell Labs](https://bartoszosiej.github.io/) · Founder: Bartosz Osi
 [![CI](https://github.com/BartoszOsiej/pqbit/actions/workflows/ci.yml/badge.svg)](https://github.com/BartoszOsiej/pqbit/actions/workflows/ci.yml)
 [![CodeQL](https://img.shields.io/badge/CodeQL-rust%20%2B%20actions-blue?style=flat-square)](https://github.com/BartoszOsiej/pqbit/security/code-scanning)
 [![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-107%20passing-brightgreen?style=flat-square)](#verification)
+[![Tests](https://img.shields.io/badge/tests-109%20passing-brightgreen?style=flat-square)](#verification)
 
 ## Why
 
@@ -48,7 +48,7 @@ Not "a faster Bitcoin". Not "a better store of value". One thesis, executed clea
 
 - `pqbit-core` — quantum-resistant transaction model: TxIn/TxOut/Transaction, canonical sighash preimage, PQ signature verification via [bitcoinpqc](https://crates.io/crates/bitcoinpqc) (ML-DSA-44, SLH-DSA-SHA2-128s)
 - `pqbit-node` — testnet chain engine: blocks, SHA-256d PoW (leading-zero-bits difficulty), coinbase with height commitment, **UTXO set with ML-DSA spend authorization**, CLI miner
-- **Test suite 107/107 green** (core 8 + node 99): Merkle UTXO state root + inclusion proof (`/utxo-proof`), wallet `send` selects multiple UTXOs and returns change, UTXO state-root commitment in block header (checked on apply; miners compute post-state root), Kahn longest-path mempool depth recompute per mined batch, bounded concurrent P2P/status connections (excess dropped before thread spawn), block assembly continues past oversized packages, mining log-failure rollback (chain/store/pool), wallet secret key file mode 0600 + recipient PQ key validation, genesis mining, PoW rejection, difficulty retarget (5-minute target, 144-block window, rollback-safe), measured ML-DSA/SLH-DSA verification cost, feerate-based package eviction + RBF with strict fee bump + minimum relay feerate + CPFP block assembly, sync-cursor hardening against far-future stashed blocks, block-count decode cap, empty-block rejection, valid PQ spend (ML-DSA-44 + SLH-DSA-SHA2-128s), cross-algorithm forgery rejection, tampered-signature rejection, double-spend impossibility (including duplicate inputs in one tx and extra coinbase outputs), fee accounting + fee-rate block assembly, wire codecs, gossip convergence, mempool relay, fork-choice reorg v2 (undo log + hash-indexed fork store), crash-safe block log / torn-write repair, rate limiting, live flood rejection
+- **Test suite 109/109 green** (core 8 + node 101): Merkle UTXO state root + inclusion proof (`/utxo-proof`), wallet `send` selects multiple UTXOs and returns change, UTXO state-root commitment in block header (checked on apply; miners compute post-state root), Kahn longest-path mempool depth recompute per mined batch, bounded concurrent P2P/status connections (excess dropped before thread spawn), block assembly continues past oversized packages, mining log-failure rollback (chain/store/pool), wallet secret key file mode 0600 + recipient PQ key validation, genesis mining, PoW rejection, difficulty retarget (5-minute target, 144-block window, rollback-safe), measured ML-DSA/SLH-DSA verification cost, feerate-based package eviction + RBF with strict fee bump + minimum relay feerate + CPFP block assembly, sync-cursor hardening against far-future stashed blocks, block-count decode cap, empty-block rejection, valid PQ spend (ML-DSA-44 + SLH-DSA-SHA2-128s), cross-algorithm forgery rejection, tampered-signature rejection, double-spend impossibility (including duplicate inputs in one tx and extra coinbase outputs), fee accounting + fee-rate block assembly, wire codecs, gossip convergence, mempool relay, fork-choice reorg v2 (undo log + hash-indexed fork store), crash-safe block log / torn-write repair, rate limiting, live flood rejection
 - [CHAIN_PARAMS.md](CHAIN_PARAMS.md) — v1.0 proposal for the mainnet freeze (networks, genesis, emission, address format, consensus changes)
 - [GENESIS.md](GENESIS.md) — draft v0.1 of genesis parameters, open for public review
 - [WHITEPAPER.md](WHITEPAPER.md) — technical whitepaper (DRAFT v0.1): primitives, wire format, consensus, reorg/persistence engineering, twenty-one real bugs, open problems
@@ -74,7 +74,7 @@ $ pqbit-node mine --blocks 3 --difficulty 14 --reward 50
 ```bash
 git clone https://github.com/BartoszOsiej/pqbit
 cd pqbit
-cargo test --release          # 107 tests: core, dual-PQ chain, fees, chained mempool, reorg/undo, store, persistence, p2p, rate limit, status, wallet cycle
+cargo test --release          # 109 tests: core, dual-PQ chain, fees, chained mempool, reorg/undo, store, persistence, p2p, rate limit, status, wallet cycle
 
 # generate a wallet (payout address + signing key):
 cargo run -p pqbit --bin pqbit-node -- wallet --write
@@ -119,7 +119,7 @@ privilege beyond a ≤100-coin stash that can never be spent (see
 
 ## Verification
 
-All 107 tests pass in CI on every push (unit, dual-PQ chain, fee policy, chained mempool,
+All 109 tests pass in CI on every push (unit, dual-PQ chain, fee policy, chained mempool,
 wire-codec, gossip convergence, mempool relay, fork-choice reorg v2 / undo log,
 crash-safe block log). Run locally:
 

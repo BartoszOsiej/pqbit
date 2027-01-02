@@ -1757,7 +1757,7 @@ mod tests {
     /// (ChainState, blocks).
     fn mined_chain(n: u64) -> (ChainState, Vec<Block>) {
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let mut blocks = Vec::new();
         for h in 1..=n {
             let blk = Block {
@@ -1879,7 +1879,7 @@ mod tests {
         use pqbit_core::sign_pq;
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let mut pool = Mempool::new();
         let mut prev = String::new();
         for h in 1..=2u64 {
@@ -1946,7 +1946,7 @@ mod tests {
         use pqbit_core::{sign_pq, TxIn};
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
         let to = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let mut blocks = Vec::new();
         for h in 1..=76u64 {
             let blk = mine_block(
@@ -1997,7 +1997,7 @@ mod tests {
         let tip_a = st.tip_hash.clone();
         let a = node_with(st, blocks, "10.0.0.21:18444");
         *a.pool.lock().unwrap() = pool;
-        let b = node_with(ChainState::new(D), Vec::new(), "10.0.0.22:18444");
+        let b = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.22:18444");
         let addr_b = spawn_server(b.clone());
 
         let r = gossip_round(&addr_b, &a).expect("bounded tx broadcast round");
@@ -2009,7 +2009,7 @@ mod tests {
 
     #[test]
     fn inbound_connection_cap_drops_excess_before_handshake() {
-        let node = node_with(ChainState::new(D), Vec::new(), "10.0.0.29:18444");
+        let node = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.29:18444");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         std::thread::spawn(move || {
@@ -2082,7 +2082,7 @@ mod tests {
             let _gm = read_message(&mut s).unwrap();
             write_message(&mut s, MSG_MEMPOOL, &Mempool::encode_all(&[])).unwrap();
         });
-        let c = node_with(ChainState::new(D), Vec::new(), "10.0.0.19:18444");
+        let c = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.19:18444");
         let r = gossip_round(&addr, &c).expect("round with hostile far-future block");
         assert_eq!(c.best_height(), 0, "far-future block was not applied");
         assert_eq!(r.pulled, 0, "stashed block is not counted as pulled");
@@ -2098,7 +2098,7 @@ mod tests {
         let b = node_with(st_b, blocks_b, "10.0.0.17:18444");
         let addr_b = spawn_server(b.clone());
 
-        let c = node_with(ChainState::new(D), Vec::new(), "10.0.0.18:18444");
+        let c = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.18:18444");
         let r = gossip_round(&addr_b, &c).expect("multi-batch pull");
         assert_eq!(r.pulled, n as usize);
         assert_eq!(c.best_height(), n);
@@ -2281,7 +2281,7 @@ mod tests {
     fn rate_limited_inbound_conn_is_rejected() {
         // live: 2-conn limiter; the 3rd inbound connection from 127.0.0.1 is
         // dropped before handshake by handle_conn itself
-        let st = node_with(ChainState::new(D), Vec::new(), "127.0.0.1:1");
+        let st = node_with(ChainState::test_new(D), Vec::new(), "127.0.0.1:1");
         *st.rate.lock().unwrap() = RateLimiter::with_limits(2, 60, 1024);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr").to_string();
@@ -2324,7 +2324,7 @@ mod tests {
         let (their_height, blocks) = pull_blocks(&addr, 0).expect("pull");
         assert_eq!(their_height, 2);
         assert_eq!(blocks.len(), 2);
-        let mut st_b = ChainState::new(D);
+        let mut st_b = ChainState::test_new(D);
         for b in &blocks {
             st_b.apply_block(b, REWARD).expect("B applies valid block");
         }
@@ -2341,7 +2341,7 @@ mod tests {
         let tip_a = st_a.tip_hash.clone();
         let a = node_with(st_a, blocks_a, "10.0.0.9:18444");
 
-        let (st_b, empty) = (ChainState::new(D), Vec::new());
+        let (st_b, empty) = (ChainState::test_new(D), Vec::new());
         let b = node_with(st_b, empty, "10.0.0.8:18444");
 
         let addr_b = spawn_server(b.clone());
@@ -2382,7 +2382,7 @@ mod tests {
         let b = node_with(st_b, blocks_b, "10.0.0.7:18444");
         let addr_b = spawn_server(b.clone());
 
-        let c = node_with(ChainState::new(D), Vec::new(), "10.0.0.6:18444");
+        let c = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.6:18444");
         let r = gossip_round(&addr_b, &c).expect("gossip round");
         assert_eq!(r.pulled, 3);
         assert_eq!(r.pushed, 0);
@@ -2395,15 +2395,15 @@ mod tests {
     fn addr_propagation_via_getaddr() {
         // B already knows A. C dials B: C must learn A's addr from B's book
         // (GETADDR), and B must learn C's addr (C's announcement).
-        let (st, empty) = (ChainState::new(D), Vec::<Block>::new());
+        let (st, empty) = (ChainState::test_new(D), Vec::<Block>::new());
         let a = node_with(st, empty, "10.0.0.1:18444"); // only referenced by addr
         let a_addr = a.listen.clone();
 
-        let b = node_with(ChainState::new(D), Vec::new(), "10.0.0.2:18444");
+        let b = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.2:18444");
         b.book.lock().unwrap().merge(&a_addr, now_unix());
         let addr_b = spawn_server(b.clone());
 
-        let c = node_with(ChainState::new(D), Vec::new(), "10.0.0.3:18444");
+        let c = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.3:18444");
         let r = gossip_round(&addr_b, &c).expect("round C→B");
         assert_eq!(r.learned, 1, "C learns exactly A");
         assert!(c.book.lock().unwrap().addrs().contains(&a_addr));
@@ -2436,7 +2436,7 @@ mod tests {
             }
         });
 
-        let b = node_with(ChainState::new(D), Vec::new(), "127.0.0.1:3");
+        let b = node_with(ChainState::test_new(D), Vec::new(), "127.0.0.1:3");
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::clone(&stop);
         let b2 = b.clone();
@@ -2465,7 +2465,7 @@ mod tests {
 
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
         let (st_a, blocks_a) = {
-            let mut st = ChainState::new(D);
+            let mut st = ChainState::test_new(D);
             let blk = Block {
                 height: 1,
                 prev_hash: String::new(),
@@ -2516,7 +2516,7 @@ mod tests {
             .accept(&tx, &a.chain.lock().unwrap())
             .expect("pool A");
 
-        let b = node_with(ChainState::new(D), Vec::new(), "10.0.0.12:18444");
+        let b = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.12:18444");
         let addr_b = spawn_server(b.clone());
 
         let r = gossip_round(&addr_b, &a).expect("round");
@@ -2542,7 +2542,7 @@ mod tests {
 
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
         let (st, blocks) = {
-            let mut st = ChainState::new(D);
+            let mut st = ChainState::test_new(D);
             let blk = Block {
                 height: 1,
                 prev_hash: String::new(),
@@ -2610,7 +2610,7 @@ mod tests {
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
 
         // common ancestor: block 1
-        let mut st0 = ChainState::new(D);
+        let mut st0 = ChainState::test_new(D);
         let b1 = {
             let blk = Block {
                 height: 1,
@@ -2716,7 +2716,7 @@ mod tests {
     fn bad_push_block_is_rejected() {
         // A pushes a garbage block to B: B must reject it (BadBlock) and its
         // chain must stay untouched.
-        let b = node_with(ChainState::new(D), Vec::new(), "10.0.0.5:18444");
+        let b = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.5:18444");
         let junk = fake_block(1, ""); // no PoW, wrong chaining
         let err = b.apply_incoming(&junk).unwrap_err();
         assert!(matches!(err, NetError::BadBlock(_)));
@@ -2728,7 +2728,7 @@ mod tests {
     fn forged_sibling_rejected_and_fork_store_bounded() {
         use pqbit_core::generate_pq_keypair;
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
-        let mut st0 = ChainState::new(D);
+        let mut st0 = ChainState::test_new(D);
         let b1 = {
             let blk = Block {
                 height: 1,
@@ -2801,7 +2801,7 @@ mod tests {
         };
 
         // Canonical chain A: b1 <- b2a
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let b1 = mine(
             1,
             String::new(),
@@ -2892,7 +2892,7 @@ mod tests {
         use pqbit_core::sign_pq;
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
         let to = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
-        let mut st = ChainState::new(D);
+        let mut st = ChainState::test_new(D);
         let b1 = crate::chain::mine_block(
             Block {
                 height: 1,
@@ -2950,7 +2950,7 @@ mod tests {
         let path = dir.join("chain.bin");
         std::fs::write(&path, b"").unwrap();
         let kp = generate_pq_keypair(SigAlgo::MlDsa44).unwrap();
-        let mut n = node_with(ChainState::new(D), vec![], "10.0.0.26:18444");
+        let mut n = node_with(ChainState::test_new(D), vec![], "10.0.0.26:18444");
         // Read-only handle: append() must fail with EBADF, simulating ENOSPC.
         let ro = std::fs::File::open(&path).unwrap();
         n.chain_log = Arc::new(Mutex::new(Some(BlockLog::from_file(ro, path.clone()))));
@@ -3008,7 +3008,7 @@ mod tests {
             1_000_000,
         )
         .expect("mine block 1");
-        let mut n = node_with(ChainState::new(D), vec![], "10.0.0.28:18444");
+        let mut n = node_with(ChainState::test_new(D), vec![], "10.0.0.28:18444");
         n.apply_incoming(&blk1).expect("apply block 1");
         let tip_before = n.chain.lock().unwrap().tip_hash.clone();
         let supply_before = n.chain.lock().unwrap().total_supply;
@@ -3078,7 +3078,7 @@ mod tests {
             1_000_000,
         )
         .expect("mine");
-        let mut n = node_with(ChainState::new(D), vec![], "10.0.0.27:18444");
+        let mut n = node_with(ChainState::test_new(D), vec![], "10.0.0.27:18444");
         n.chain_log = Arc::new(Mutex::new(Some(BlockLog::open(&path).unwrap())));
         let barrier = Arc::new(std::sync::Barrier::new(4));
         let mut handles = Vec::new();
@@ -3108,7 +3108,7 @@ mod tests {
 
     #[test]
     fn cross_network_handshake_is_rejected() {
-        let node = node_with(ChainState::new(D), Vec::new(), "10.0.0.30:18444");
+        let node = node_with(ChainState::test_new(D), Vec::new(), "10.0.0.30:18444");
         let addr = spawn_server(node);
         let mut c = TcpStream::connect(&addr).unwrap();
         c.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
