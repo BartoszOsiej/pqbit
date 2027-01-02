@@ -214,6 +214,37 @@ enum Cmd {
     },
 }
 
+/// Encode a PQ verifying key as `pq1` + hex(pubkey) + 8 hex checksum chars.
+fn address_encode(pubkey: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"pqbit-address-v1");
+    h.update(pubkey);
+    let d = h.finalize();
+    format!("pq1{}{}", hex::encode(pubkey), hex::encode(&d[..4]))
+}
+
+/// Decode a `pq1...` address (or legacy raw hex pubkey) into pubkey bytes.
+fn address_decode(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    if !s.starts_with("pq1") {
+        return hex::decode(s).map_err(|_| "bad address hex".to_string());
+    }
+    let body = &s[3..];
+    if body.len() < 8 {
+        return Err("address too short".to_string());
+    }
+    let (pk_hex, ck_hex) = body.split_at(body.len() - 8);
+    let pk = hex::decode(pk_hex).map_err(|_| "bad address hex".to_string())?;
+    if algo_for_pubkey(&pk).is_none() {
+        return Err("unsupported PQ public key length".to_string());
+    }
+    let want = address_encode(&pk);
+    if !want.eq_ignore_ascii_case(s) || !ck_hex.eq_ignore_ascii_case(&want[want.len() - 8..]) {
+        return Err("bad address checksum".to_string());
+    }
+    Ok(pk)
+}
+
 /// Create a file readable/writable only by its owner (0600 on Unix).
 #[cfg(unix)]
 fn create_private_file(path: &str) -> std::io::Result<std::fs::File> {
@@ -442,7 +473,7 @@ fn main() {
             let mut st = ChainState::new_with_network(net.id(), difficulty);
             let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
             let payout_pk: Vec<u8> = match &payout {
-                Some(h) => hex::decode(h).expect("payout hex"),
+                Some(h) => address_decode(h).expect("payout address"),
                 None => kp.public_key.bytes.clone(),
             };
             let t0 = std::time::Instant::now();
@@ -528,7 +559,9 @@ fn main() {
                     }
                 );
                 println!();
-                println!("  public key (payout address):");
+                println!("  address (pq1...):");
+                println!("    {}", address_encode(&kp.public_key.bytes));
+                println!("  public key hex:");
                 println!("    {}", hex::encode(&kp.public_key.bytes));
                 println!();
                 println!("  secret key (NEVER share; this is the only copy):",);
@@ -542,6 +575,8 @@ key signs spends. Re-run with --write to store as files."
         }
         Cmd::Balance { address, utxos } => {
             let raw = std::fs::read_to_string(&utxos).expect("read utxos file");
+            let pk_bytes = address_decode(&address).expect("address");
+            let address = address.trim().to_string();
             let mut st = ChainState::new(0);
             for line in raw.lines() {
                 let it: Vec<&str> = line.split_whitespace().collect();
@@ -566,7 +601,6 @@ key signs spends. Re-run with --write to store as files."
                     _ => {}
                 }
             }
-            let pk_bytes = hex::decode(&address).unwrap_or_default();
             let total = st.balance_of(&pk_bytes);
             let count = st.utxos_of(&pk_bytes).len();
             println!("address   : {}…", &address[..16.min(address.len())]);
@@ -599,7 +633,7 @@ key signs spends. Re-run with --write to store as files."
                 eprintln!("ERROR: public key is not a supported PQ output type");
                 std::process::exit(1);
             });
-            let to_bytes = hex::decode(&to).expect("to hex");
+            let to_bytes = address_decode(&to).expect("to address");
             if algo_for_pubkey(&to_bytes).is_none() {
                 eprintln!("ERROR: recipient key is not a supported PQ output type");
                 std::process::exit(1);
@@ -848,7 +882,7 @@ key signs spends. Re-run with --write to store as files."
             let mut st = ChainState::new_with_network(net.id(), difficulty);
             let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
             let payout_pk: Vec<u8> = match &payout {
-                Some(h) => hex::decode(h).expect("payout hex"),
+                Some(h) => address_decode(h).expect("payout address"),
                 None => kp.public_key.bytes.clone(),
             };
             // Boot replay: if a chain file exists, validate every stored block
@@ -1080,5 +1114,24 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "secret key file must be owner-only");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pq1_address_roundtrip_and_checksum() {
+        let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
+        let addr = address_encode(&kp.public_key.bytes);
+        assert!(addr.starts_with("pq1"));
+        assert_eq!(address_decode(&addr).expect("decode"), kp.public_key.bytes);
+        // Legacy raw hex still decodes.
+        assert_eq!(
+            address_decode(&hex::encode(&kp.public_key.bytes)).expect("legacy"),
+            kp.public_key.bytes
+        );
+        // Any checksum change is rejected.
+        let mut bad = addr.clone();
+        let last = if bad.ends_with('0') { '1' } else { '0' };
+        bad.pop();
+        bad.push(last);
+        assert!(address_decode(&bad).is_err());
     }
 }
