@@ -34,9 +34,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Protocol magic: "PQBT".
-pub const MAGIC: u32 = 0x5051_4254;
+pub const MAGIC: u32 = crate::chain::Network::Mainnet.magic();
 /// Wire protocol version (bump on breaking change).
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// Hard cap for a single framed message (4 MiB; a full PQ block is far below).
 pub const MAX_MSG: usize = 4 * 1024 * 1024;
 /// Minimum encoded size of one element on the wire. Untrusted counts are
@@ -689,6 +689,8 @@ impl RateLimiter {
 /// behind Arc<Mutex<…>> so inbound threads and the gossiper see one node.
 #[derive(Clone)]
 pub struct NodeState {
+    /// Consensus network for magic/handshake checks.
+    pub network: crate::chain::Network,
     /// The addr we advertise to peers ("ip:port" they can dial back).
     pub listen: String,
     /// Coinbase reward cap (validation parameter).
@@ -918,14 +920,15 @@ pub fn handle_conn(mut stream: TcpStream, state: &NodeState) -> Result<(), NetEr
     if m.kind != MSG_HANDSHAKE {
         return Err(NetError::UnknownMsg(m.kind));
     }
+    let expected_magic = state.network.magic();
     let (magic, _version, _their_height) = decode_handshake(&m.payload)?;
-    if magic != MAGIC {
+    if magic != expected_magic {
         return Err(NetError::BadMagic);
     }
     write_message(
         &mut stream,
         MSG_HANDSHAKE,
-        &encode_handshake(MAGIC, VERSION, state.best_height()),
+        &encode_handshake(expected_magic, VERSION, state.best_height()),
     )?;
 
     loop {
@@ -1382,14 +1385,14 @@ pub fn gossip_round(peer: &str, state: &NodeState) -> Result<GossipRound, NetErr
     write_message(
         &mut s,
         MSG_HANDSHAKE,
-        &encode_handshake(MAGIC, VERSION, our_height),
+        &encode_handshake(state.network.magic(), VERSION, our_height),
     )?;
     let m = read_message(&mut s)?;
     if m.kind != MSG_HANDSHAKE {
         return Err(NetError::UnknownMsg(m.kind));
     }
     let (magic, _v, their_height) = decode_handshake(&m.payload)?;
-    if magic != MAGIC {
+    if magic != state.network.magic() {
         return Err(NetError::BadMagic);
     }
     let mut round = GossipRound {
@@ -1779,6 +1782,7 @@ mod tests {
 
     fn node_with(chain: ChainState, blocks: Vec<Block>, listen: &str) -> NodeState {
         NodeState {
+            network: crate::chain::Network::Mainnet,
             listen: listen.to_string(),
             reward: REWARD,
             blocks: Arc::new(Mutex::new(BlockStore::from_canonical(blocks))),
@@ -3100,5 +3104,30 @@ mod tests {
         assert_eq!(n.blocks.lock().unwrap().len(), 1);
         assert_eq!(BlockLog::load(&path).unwrap().blocks.len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cross_network_handshake_is_rejected() {
+        let node = node_with(ChainState::new(D), Vec::new(), "10.0.0.30:18444");
+        let addr = spawn_server(node);
+        let mut c = TcpStream::connect(&addr).unwrap();
+        c.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        write_message(
+            &mut c,
+            MSG_HANDSHAKE,
+            &encode_handshake(crate::chain::Network::Testnet.magic(), VERSION, 0),
+        )
+        .unwrap();
+        match read_message(&mut c) {
+            Err(NetError::Io(e))
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                ) => {}
+            other => panic!(
+                "testnet magic must not handshake with a mainnet node, got {:?}",
+                other.map(|m| m.kind)
+            ),
+        }
     }
 }

@@ -149,6 +149,48 @@ pub const MAX_BLOCK_WEIGHT: usize = 1_000_000;
 /// Per-transaction weight cap (bounds ML-DSA verification work per tx).
 pub const MAX_TX_WEIGHT: usize = 64_000;
 
+/// Consensus network. Identifiers and magic are frozen in CHAIN_PARAMS.md.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Network {
+    Mainnet,
+    Testnet,
+}
+
+#[allow(dead_code)]
+impl Network {
+    pub const fn id(self) -> u32 {
+        match self {
+            Network::Mainnet => 1,
+            Network::Testnet => 2,
+        }
+    }
+
+    pub const fn magic(self) -> u32 {
+        match self {
+            Network::Mainnet => 0x5051_4254,
+            Network::Testnet => 0x5051_5454,
+        }
+    }
+
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Network::Mainnet => 18444,
+            Network::Testnet => 18445,
+        }
+    }
+
+    pub const fn initial_difficulty(self) -> u32 {
+        match self {
+            Network::Mainnet => 24,
+            Network::Testnet => 16,
+        }
+    }
+
+    pub const fn address_prefix(self) -> &'static str {
+        "pq1"
+    }
+}
+
 /// Target block interval: 5 minutes (300 seconds).
 pub const TARGET_BLOCK_SECS: u64 = 5 * 60;
 /// Difficulty retarget window in blocks: 144 blocks (12 hours at 5 min).

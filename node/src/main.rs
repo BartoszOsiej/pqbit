@@ -10,7 +10,7 @@ mod net;
 mod persist;
 mod store;
 
-use chain::{mine_block, Block, ChainState};
+use chain::{mine_block, Block, ChainState, Network};
 use clap::{Parser, Subcommand};
 use pqbit_core::{algo_for_pubkey, generate_pq_keypair, SigAlgo};
 use sha2::{Digest, Sha256};
@@ -32,6 +32,23 @@ impl PqAlgo {
         match self {
             PqAlgo::MlDsa44 => SigAlgo::MlDsa44,
             PqAlgo::SlhDsaSha2_128s => SigAlgo::SlhDsaSha2_128s,
+        }
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum NetChoice {
+    #[value(name = "mainnet")]
+    Mainnet,
+    #[value(name = "testnet")]
+    Testnet,
+}
+
+impl NetChoice {
+    fn network(self) -> Network {
+        match self {
+            NetChoice::Mainnet => Network::Mainnet,
+            NetChoice::Testnet => Network::Testnet,
         }
     }
 }
@@ -66,6 +83,9 @@ enum Cmd {
         /// Extended dump format: "value pubkey_hex txid_hex vout" (for `send`)
         #[arg(long, default_value_t = false)]
         extended: bool,
+        /// Consensus network (testnet default)
+        #[arg(long, value_enum, default_value = "testnet")]
+        network: NetChoice,
     },
     /// Verify the PQ signing machinery end-to-end (keygen → sign → verify)
     SelfTest,
@@ -78,6 +98,9 @@ enum Cmd {
         /// Extended UTXO dump (from `mine/serve --dump-utxos --extended`)
         #[arg(long)]
         utxos: String,
+        /// Consensus network (testnet default)
+        #[arg(long, value_enum, default_value = "testnet")]
+        network: NetChoice,
     },
     /// Push a signed tx to a LIVE node over the p2p wire (handshake + MSG_TX);
     /// the node validates it into its mempool, miners will pack it.
@@ -141,6 +164,9 @@ enum Cmd {
         /// Passphrase for an encrypted pqbit.sk file
         #[arg(long)]
         passphrase: Option<String>,
+        /// Consensus network (signature domain; testnet default)
+        #[arg(long, value_enum, default_value = "testnet")]
+        network: NetChoice,
     },
     /// Mine a local chain and gossip with peers: `pqbit-node serve --seed 127.0.0.1:18445`
     Serve {
@@ -182,6 +208,9 @@ enum Cmd {
         /// Minimum relay feerate in pq-sats per 1e6 weight units (0 = any fee)
         #[arg(long = "min-feerate", default_value_t = 0)]
         min_feerate: u64,
+        /// Consensus network (testnet default)
+        #[arg(long, value_enum, default_value = "testnet")]
+        network: NetChoice,
     },
 }
 
@@ -403,12 +432,14 @@ fn main() {
             payout,
             dump_utxos,
             extended,
+            network,
         } => {
-            println!("pqbit-node :: testnet miner");
+            let net = network.network();
+            println!("pqbit-node :: miner ({:?})", net);
             println!("  difficulty : {difficulty} leading zero bits");
             println!("  reward     : {reward} pq-sats / block");
             println!();
-            let mut st = ChainState::new(difficulty);
+            let mut st = ChainState::new_with_network(net.id(), difficulty);
             let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
             let payout_pk: Vec<u8> = match &payout {
                 Some(h) => hex::decode(h).expect("payout hex"),
@@ -551,7 +582,9 @@ key signs spends. Re-run with --write to store as files."
             fee,
             amount,
             passphrase,
+            network,
         } => {
+            let net = network.network();
             use pqbit_core::{sign_pq, verify_pq, Transaction, TxIn, TxOut};
             use std::io::Write;
 
@@ -630,7 +663,7 @@ key signs spends. Re-run with --write to store as files."
                 },
                 locktime: 0,
             };
-            let msg = tx.sighash();
+            let msg = tx.sighash_with_network(net.id());
             for inp in &mut tx.inputs {
                 inp.signature = sign_pq(algo, &sk_bytes, &msg).expect("sign");
             }
@@ -665,7 +698,8 @@ key signs spends. Re-run with --write to store as files."
             println!("  fee     : {fee} pq-sats (paid to miner)");
             println!("  tx file : {out} (wire hex — inject via `submit` or `broadcast`)");
         }
-        Cmd::Submit { tx, utxos } => {
+        Cmd::Submit { tx, utxos, network } => {
+            let net = network.network();
             use crate::mempool::Mempool;
 
             let hex_str = std::fs::read_to_string(&tx)
@@ -677,7 +711,7 @@ key signs spends. Re-run with --write to store as files."
             let transaction = &decoded;
 
             // rebuild a ChainState from the extended UTXO dump
-            let mut st = ChainState::new(0);
+            let mut st = ChainState::new_with_network(net.id(), 0);
             let raw = std::fs::read_to_string(&utxos).expect("read utxos");
             for line in raw.lines() {
                 let it: Vec<&str> = line.split_whitespace().collect();
@@ -693,7 +727,7 @@ key signs spends. Re-run with --write to store as files."
             let mut pool = Mempool::new();
             match pool.accept(transaction, &st) {
                 Ok(()) => {
-                    let txid = hex::encode(transaction.sighash());
+                    let txid = hex::encode(transaction.sighash_with_network(net.id()));
                     println!(
                         "tx {}… ACCEPTED ({} input(s), {} output(s)) — valid against UTXO dump",
                         &txid[..16],
@@ -799,14 +833,19 @@ key signs spends. Re-run with --write to store as files."
             chain_file,
             status_port,
             min_feerate,
+            network,
         } => {
-            println!("pqbit-node :: p2p peer (phase 3 — gossip: addr exchange + push/pull)");
+            let net = network.network();
+            println!(
+                "pqbit-node :: p2p peer ({:?}, phase 3 — gossip: addr exchange + push/pull)",
+                net
+            );
             println!(
                 "  mining {} blocks @ {} bits, serving on {}",
                 blocks, difficulty, listen
             );
             println!();
-            let mut st = ChainState::new(difficulty);
+            let mut st = ChainState::new_with_network(net.id(), difficulty);
             let kp = generate_pq_keypair(SigAlgo::MlDsa44).expect("keygen");
             let payout_pk: Vec<u8> = match &payout {
                 Some(h) => hex::decode(h).expect("payout hex"),
@@ -874,7 +913,7 @@ key signs spends. Re-run with --write to store as files."
             println!();
             println!(
                 "  serving   : {listen}  (magic={:#010x}, wire v{})",
-                net::MAGIC,
+                net.magic(),
                 net::VERSION
             );
             if !seeds.is_empty() {
@@ -892,6 +931,7 @@ key signs spends. Re-run with --write to store as files."
                 println!("  min relay  : {min_feerate} pq-sats per 1e6 WU");
             }
             let state = net::NodeState {
+                network: net,
                 listen: listen.clone(),
                 reward,
                 blocks: Arc::clone(&store),
